@@ -18,7 +18,7 @@ except ModuleNotFoundError:
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-IDS = ("android", "rdp", "vnc", "spice", "x11")
+IDS = ("android", "rdp", "vnc", "spice", "x11", "mtp")
 PLATFORMS = {
     ("x86_64-pc-windows-msvc", "windows-msvc"),
     ("aarch64-pc-windows-msvc", "windows-msvc"),
@@ -44,8 +44,8 @@ def digest(data: bytes) -> str:
 
 def ipc_version(component: str) -> int:
     source = ROOT / "crates/nyaterm-native-protocol/src"
-    path = source / ({"android": "android/ipc.rs", "spice": "spice/protocol.rs", "x11": "x11.rs"}.get(component, "protocol.rs"))
-    name = "X11_PROTOCOL_VERSION" if component == "x11" else "SPICE_PROTOCOL_VERSION" if component == "spice" else "VNC_PROTOCOL_VERSION" if component == "vnc" else "PROTOCOL_VERSION"
+    path = source / ({"android": "android/ipc.rs", "spice": "spice/protocol.rs", "x11": "x11.rs", "mtp": "mtp.rs"}.get(component, "protocol.rs"))
+    name = "MTP_PROTOCOL_VERSION" if component == "mtp" else "X11_PROTOCOL_VERSION" if component == "x11" else "SPICE_PROTOCOL_VERSION" if component == "spice" else "VNC_PROTOCOL_VERSION" if component == "vnc" else "PROTOCOL_VERSION"
     return int(re.search(rf"pub const {name}: u(?:16|32) = ([0-9]+);", path.read_text(encoding="utf-8"))[1])
 
 
@@ -215,7 +215,10 @@ def stage(component: str, target: str, destination: Path) -> None:
     build = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / target / "release"
     shutil.copy2(build / f"nyaterm-{component}-helper{suffix}", destination)
     shutil.copy2(ROOT / "LICENSE", destination)
-    if component == "android":
+    if component == "mtp":
+        import prepare_mtp
+        prepare_mtp.stage(target, destination)
+    elif component == "android":
         import prepare_android
         prepare_android.stage_runtime(prepare_android.STAGING / "adb" / target, prepare_android.STAGING / "ffmpeg" / target, destination)
         prepare_android.write_resource_manifest(destination, target)
@@ -259,6 +262,9 @@ def main() -> None:
         parser.error("component and target are required")
     if args.operation == "test":
         environment = os.environ.copy()
+        if args.component == "mtp":
+            import prepare_mtp
+            environment = prepare_mtp.environment(args.target)
         if args.component == "android":
             import prepare_android
             _, ffmpeg = prepare_android.prepare(args.target)
@@ -279,6 +285,9 @@ def main() -> None:
         return
     if args.operation == "build":
         env = os.environ.copy()
+        if args.component == "mtp":
+            import prepare_mtp
+            env = prepare_mtp.environment(args.target)
         if args.component == "android":
             import prepare_android
             _, ffmpeg = prepare_android.prepare(args.target)
