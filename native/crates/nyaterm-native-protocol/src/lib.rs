@@ -47,3 +47,5 @@ pub mod secret;
 pub mod spice;
 
 pub mod x11;
+
+pub mod mtp;
