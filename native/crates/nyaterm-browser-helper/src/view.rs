@@ -10,7 +10,7 @@
 //! away from would otherwise keep a core busy.
 
 use nyaterm_native_protocol::browser::policy::{CertificatePolicy, Origin, diagnostic_origin};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler,
+    TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -92,6 +92,7 @@ pub struct View {
     visible: bool,
     suspension: Rc<Cell<Option<bool>>>,
     emit: Emitter,
+    tls_ports: Rc<RefCell<crate::certificate::TlsPortPolicy>>,
     /// Read by the authentication handler on every challenge, so it can change
     /// while the page is open.
     credentials: Arc<Mutex<Credentials>>,
@@ -139,6 +140,7 @@ impl View {
             visible: true,
             suspension: Rc::new(Cell::new(Some(false))),
             emit: emit.clone(),
+            tls_ports: Rc::new(RefCell::new(crate::certificate::TlsPortPolicy::default())),
             credentials: Arc::new(Mutex::new(Credentials::default())),
             auth_attempts: Arc::new(Mutex::new(0)),
             origin: Origin::parse(origin_url).ok_or("unsupported browser origin")?,
@@ -154,6 +156,8 @@ impl View {
         if !devtools {
             view.restrict_settings();
         }
+        view.tls_ports.borrow_mut().admit(origin_url);
+        view.attach_tls_port_policy(&environment, emit.clone())?;
         view.attach_policy(emit.clone())?;
         view.attach_events(emit.clone())?;
         view.attach_authentication(emit.clone())?;
@@ -628,6 +632,58 @@ impl View {
             .map_err(|_| "Cannot install browser certificate policy".into())
     }
 
+    fn attach_tls_port_policy(
+        &self,
+        environment: &ICoreWebView2Environment,
+        emit: Emitter,
+    ) -> Result<(), String> {
+        let install = || -> windows::core::Result<()> {
+            let policy = self.tls_ports.clone();
+            let environment = environment.clone();
+            let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let request = unsafe { args.Request()? };
+                let mut uri = PWSTR::null();
+                unsafe {
+                    request.Uri(&mut uri)?;
+                }
+                if !policy.borrow_mut().admit(&take_pwstr(uri)) {
+                    let response = unsafe {
+                        environment.CreateWebResourceResponse(
+                            None::<&windows::Win32::System::Com::IStream>,
+                            403,
+                            windows::core::w!("Forbidden"),
+                            windows::core::w!("Content-Length: 0"),
+                        )?
+                    };
+                    unsafe {
+                        args.SetResponse(&response)?;
+                    }
+                    emit.send(BrowserEvent::ActionBlocked {
+                        action: "another TLS port on this host; open a separate connection".into(),
+                    });
+                }
+                Ok(())
+            }));
+            let mut token = 0;
+            unsafe {
+                self.webview
+                    .add_WebResourceRequested(&handler, &mut token)?;
+                self.webview
+                    .cast::<ICoreWebView2_22>()?
+                    .AddWebResourceRequestedFilterWithRequestSourceKinds(
+                        windows::core::w!("*"),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                    )?;
+            }
+            Ok(())
+        };
+        install().map_err(|_| "Update WebView2 to enforce certificate port isolation".into())
+    }
+
     fn attach_policy(&self, emit: Emitter) -> Result<(), String> {
         let install = || -> windows::core::Result<()> {
             let mut token = 0;
@@ -737,6 +793,7 @@ impl View {
         // stop an answer loop inside one page load, not to lock a user out of a
         // page they navigate back to.
         let starting_attempts = Arc::clone(&self.auth_attempts);
+        let tls_ports = self.tls_ports.clone();
         let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else {
                 return Ok(());
@@ -761,6 +818,15 @@ impl View {
                 }
                 starting_emit.send(BrowserEvent::ActionBlocked {
                     action: "non-HTTP navigation".into(),
+                });
+                return Ok(());
+            }
+            if !tls_ports.borrow_mut().admit(&url) {
+                unsafe {
+                    args.SetCancel(true)?;
+                }
+                starting_emit.send(BrowserEvent::ActionBlocked {
+                    action: "another TLS port on this host; open a separate connection".into(),
                 });
                 return Ok(());
             }

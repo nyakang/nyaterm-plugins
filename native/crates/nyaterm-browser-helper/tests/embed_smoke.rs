@@ -265,3 +265,40 @@ fn wait_for(
     }
     false
 }
+
+#[test]
+fn tls_navigation_to_another_port_is_blocked_before_network_access() {
+    let (url, _server) = serve_pages(1);
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let mut helper = spawn_helper("tls-port");
+    helper
+        .send(BrowserCommand::Initialize {
+            protocol: PROTOCOL_VERSION,
+            origin_url: "https://127.0.0.1/".into(),
+            url,
+            rect: PhysicalRect::new(0, 0, 800, 600),
+            scale_milli: 1000,
+        })
+        .unwrap();
+    assert!(wait_for(
+        &mut helper,
+        Duration::from_secs(45),
+        |event| matches!(event, BrowserEvent::Ready { .. })
+    ));
+    helper
+        .send(BrowserCommand::Navigate {
+            url: format!("https://{}/", target.local_addr().unwrap()),
+        })
+        .unwrap();
+    assert!(wait_for(
+        &mut helper,
+        Duration::from_secs(10),
+        |event| matches!(event, BrowserEvent::ActionBlocked { action } if action.contains("TLS port"))
+    ));
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    helper.shutdown();
+}
