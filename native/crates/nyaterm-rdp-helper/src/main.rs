@@ -2162,9 +2162,7 @@ fn classify_error(message: String, fallback: RdpErrorKind) -> RdpError {
         RdpErrorKind::CertificateRejected
     } else if lower.contains("hybrid_required_by_server")
         || lower.contains("requires enhanced rdp security")
-        || lower.contains("negotiat")
-        || lower.contains("nla")
-        || lower.contains("x224")
+        || lower.contains("enhanced rdp security with credssp")
     {
         // "Enhanced RDP Security with CredSSP" is a server-side negotiation
         // rejection: no credentials were checked yet. Match it before the
@@ -2173,12 +2171,15 @@ fn classify_error(message: String, fallback: RdpErrorKind) -> RdpError {
     } else if lower.contains("authentication")
         || lower.contains("credssp")
         || lower.contains("logon")
+        || lower.contains("0xc000006d")
     {
         RdpErrorKind::Authentication
     } else if lower.contains("timed out") || lower.contains("timeout") {
         RdpErrorKind::Timeout
     } else if lower.contains("refused") {
         RdpErrorKind::ConnectionRefused
+    } else if lower.contains("negotiat") || lower.contains("nla") || lower.contains("x224") {
+        RdpErrorKind::Negotiation
     } else if lower.contains("tls") || lower.contains("rustls") || lower.contains("handshake") {
         RdpErrorKind::Tls
     } else if lower.contains("clipboard") || lower.contains("cliprdr") {
@@ -2731,12 +2732,12 @@ mod tests {
 
     #[test]
     fn helper_preserves_authentication_and_certificate_policy_after_upgrade() {
-        for (use_nla, password_present) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for (use_nla, password) in [false, true].into_iter().flat_map(|use_nla| {
+            [None, Some(""), Some("test-password")].map(|password| (use_nla, password))
+        }) {
             let mut source = helper_config();
             source.use_nla = use_nla;
-            source.password = password_present.then(|| "test-password".into());
+            source.password = password.map(Into::into);
             let (output_tx, _output_rx) = mpsc::sync_channel(1);
             let (config, _, _) = build_config(
                 "session",
@@ -2857,6 +2858,31 @@ mod tests {
             classify_error("channel closed".to_string(), RdpErrorKind::Session).kind,
             RdpErrorKind::Session
         );
+    }
+
+    #[test]
+    fn logon_failures_keep_their_category_inside_negotiation_context() {
+        for message in [
+            "NLA negotiation: STATUS_LOGON_FAILURE",
+            "[x224] CredSSP authentication failed",
+            "NLA failed: 0xc000006d",
+        ] {
+            assert_eq!(
+                classify_error(message.into(), RdpErrorKind::Protocol).kind,
+                RdpErrorKind::Authentication,
+                "{message}",
+            );
+        }
+        for message in [
+            "HYBRID_REQUIRED_BY_SERVER",
+            "server requires Enhanced RDP Security with CredSSP",
+        ] {
+            assert_eq!(
+                classify_error(message.into(), RdpErrorKind::Protocol).kind,
+                RdpErrorKind::Negotiation,
+                "{message}",
+            );
+        }
     }
 
     /// Stands in for IronRDP's session error: the cause is only reachable through the
