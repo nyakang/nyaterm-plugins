@@ -10,7 +10,9 @@
 //! away from would otherwise keep a core busy.
 
 use nyaterm_native_protocol::browser::policy::{CertificatePolicy, Origin, diagnostic_origin};
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use nyaterm_native_protocol::browser::{BrowserEvent, PhysicalRect};
@@ -25,6 +27,7 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    TrySuspendCompletedHandler,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -87,7 +90,8 @@ pub struct View {
     scale_milli: u32,
     bounds: PhysicalRect,
     visible: bool,
-    suspended: bool,
+    suspension: Rc<Cell<Option<bool>>>,
+    emit: Emitter,
     /// Read by the authentication handler on every challenge, so it can change
     /// while the page is open.
     credentials: Arc<Mutex<Credentials>>,
@@ -133,7 +137,8 @@ impl View {
             scale_milli,
             bounds,
             visible: true,
-            suspended: false,
+            suspension: Rc::new(Cell::new(Some(false))),
+            emit: emit.clone(),
             credentials: Arc::new(Mutex::new(Credentials::default())),
             auth_attempts: Arc::new(Mutex::new(0)),
             origin: Origin::parse(origin_url).ok_or("unsupported browser origin")?,
@@ -325,21 +330,46 @@ impl View {
 
     /// Releases or rebuilds rendering resources without tearing the page down.
     pub fn set_suspended(&mut self, suspended: bool) {
-        if self.suspended == suspended {
+        if self.suspension.get() == Some(suspended) {
             return;
         }
-        self.suspended = suspended;
-        // Older runtimes lack the suspend API; falling back to plain visibility
-        // still stops the compositor, which is the part that costs CPU.
+        self.suspension.set(Some(suspended));
         let Ok(webview3) = self.webview.cast::<ICoreWebView2_3>() else {
+            self.emit.send(BrowserEvent::Suspended { suspended: false });
             return;
         };
-        unsafe {
-            if suspended {
-                let _ = webview3.TrySuspend(None::<&ICoreWebView2TrySuspendCompletedHandler>);
-            } else {
-                let _ = webview3.Resume();
+        if suspended {
+            let desired = self.suspension.clone();
+            let resume = webview3.clone();
+            let emit = self.emit.clone();
+            let completed = TrySuspendCompletedHandler::create(Box::new(move |result, success| {
+                match desired.get() {
+                    None => {} // The controller has already closed.
+                    Some(false) => {
+                        // A show command can overtake asynchronous TrySuspend.
+                        // Resume again after completion so a visible page never
+                        // remains suspended by an older hide request.
+                        unsafe {
+                            resume.Resume()?;
+                        }
+                        emit.send(BrowserEvent::Suspended { suspended: false });
+                    }
+                    Some(true) => emit.send(BrowserEvent::Suspended {
+                        suspended: result.is_ok() && success,
+                    }),
+                }
+                Ok(())
+            }));
+            if unsafe { webview3.TrySuspend(&completed) }.is_err() {
+                self.emit.send(BrowserEvent::Suspended { suspended: false });
             }
+        } else if unsafe { webview3.Resume() }.is_ok() {
+            self.emit.send(BrowserEvent::Suspended { suspended: false });
+        } else {
+            self.emit.send(BrowserEvent::Fatal {
+                code: "resume".into(),
+                message: "Cannot resume browser rendering".into(),
+            });
         }
     }
 
@@ -445,10 +475,10 @@ impl View {
     /// runs, which is the whole reason a tab that "closed" can still show up in
     /// the task manager.
     pub fn close(&mut self) {
+        self.suspension.set(None);
         unsafe {
             let _ = self.controller.Close();
         }
-        self.suspended = true;
     }
 
     /// Settings every view gets, whatever the debug flags say.

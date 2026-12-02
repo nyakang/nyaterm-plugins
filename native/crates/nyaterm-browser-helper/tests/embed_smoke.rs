@@ -195,18 +195,20 @@ fn hiding_a_view_suspends_it_and_resuming_keeps_the_page() {
 
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut ready = false;
-    while Instant::now() < deadline && !ready {
+    let mut loaded = false;
+    while Instant::now() < deadline && !(ready && loaded) {
         for event in helper.drain_events() {
             if matches!(event, BrowserEvent::Ready { .. }) {
                 ready = true;
             }
+            loaded |= matches!(event, BrowserEvent::LoadingFinished { success: true, .. });
             if let BrowserEvent::Fatal { code, message } = event {
                 panic!("the helper failed before the suspend probe: {code}: {message}");
             }
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(ready, "the helper never became ready");
+    assert!(ready && loaded, "the initial page never loaded");
 
     helper
         .send(BrowserCommand::SetVisible { visible: false })
@@ -224,6 +226,15 @@ fn hiding_a_view_suspends_it_and_resuming_keeps_the_page() {
     });
     assert!(resumed, "showing a view must resume it");
 
+    // Exercise show overtaking the asynchronous suspension callback as well.
+    for _ in 0..4 {
+        helper
+            .send(BrowserCommand::SetVisible { visible: false })
+            .unwrap();
+        helper
+            .send(BrowserCommand::SetVisible { visible: true })
+            .unwrap();
+    }
     // The page survives a suspend/resume cycle: a reload here would lose the
     // user's session, which is the whole reason suspend exists next to close.
     helper

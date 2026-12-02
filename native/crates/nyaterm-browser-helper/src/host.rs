@@ -257,18 +257,13 @@ impl Session {
                 }
                 if let Some(view) = self.view.as_mut() {
                     view.set_visible(visible);
-                    view.set_suspended(!visible);
                 }
-                self.emit.send(BrowserEvent::Suspended {
-                    suspended: !visible,
-                });
                 Outcome::Continue
             }
             BrowserCommand::SetSuspended { suspended } => {
                 if let Some(view) = self.view.as_mut() {
                     view.set_suspended(suspended);
                 }
-                self.emit.send(BrowserEvent::Suspended { suspended });
                 Outcome::Continue
             }
             BrowserCommand::Navigate { url } => {
