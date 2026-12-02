@@ -2510,6 +2510,7 @@ dependencies = [
 name = "nyaterm-browser-helper"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "nyaterm-native-protocol",
  "sha2 0.11.1",
  "url",

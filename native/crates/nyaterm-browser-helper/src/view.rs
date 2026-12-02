@@ -551,10 +551,14 @@ impl View {
         let mut token = 0;
         let handler =
             ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
-                use sha2::{Digest, Sha256};
                 let Some(args) = args else {
                     return Ok(());
                 };
+                // Fail closed even if retrieving or decoding the presented
+                // certificate fails before we can display its fingerprint.
+                unsafe {
+                    args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+                }
                 let mut uri = PWSTR::null();
                 unsafe {
                     args.RequestUri(&mut uri)?;
@@ -568,10 +572,9 @@ impl View {
                 unsafe {
                     certificate.ToPemEncoding(&mut pem)?;
                 }
-                let fingerprint = Sha256::digest(take_pwstr(pem).as_bytes())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
+                let Some(fingerprint) = crate::certificate::fingerprint(&take_pwstr(pem)) else {
+                    return Ok(());
+                };
                 let mut policy = policy.lock().unwrap_or_else(|e| e.into_inner());
                 if (legacy_allow && origin.allows(&target))
                     || policy.allows(target_origin.as_str(), &fingerprint)

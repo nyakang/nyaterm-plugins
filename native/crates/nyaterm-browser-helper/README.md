@@ -8,7 +8,7 @@ the legacy component catalog must never contain a Browser entry.
 Saved HTTP Basic/Digest credentials are bound to the initial normalized origin,
 including scheme and effective port. Navigations cannot extend that authorization.
 Temporary certificate exceptions require a certificate presented by this helper
-session and match its origin and SHA-256 PEM fingerprint. The legacy allow-invalid
+session and match its origin and SHA-256 DER fingerprint. The legacy allow-invalid
 setting only applies to the initial origin. Downloads, new windows, page permissions
 and launches of external URI handlers are denied explicitly. No page URLs or search
 text may be forwarded into application logs.
