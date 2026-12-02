@@ -4,7 +4,7 @@ on:
     inputs:
       component:
         type: choice
-        options: [android, rdp, vnc, spice, x11]
+        options: [android, rdp, vnc, spice, x11, browser]
         required: true
       publish:
         type: boolean
@@ -47,7 +47,7 @@ jobs:
 
   build:
     needs: preflight
-    if: ${{ !cancelled() && inputs.component != 'x11' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.component != 'x11' && inputs.component != 'browser' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -139,7 +139,7 @@ jobs:
 
   focal:
     needs: preflight
-    if: ${{ !cancelled() && inputs.component != 'x11' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.component != 'x11' && inputs.component != 'browser' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
@@ -165,9 +165,16 @@ jobs:
     with:
       host_version: ${{ inputs.host_version }}
 
+  browser:
+    needs: preflight
+    if: ${{ !cancelled() && inputs.component == 'browser' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    uses: ./.github/workflows/browser-check.yml
+    with:
+      host_version: ${{ inputs.host_version }}
+
   sign:
-    if: ${{ !cancelled() && inputs.publish && github.ref == 'refs/heads/main' && ((inputs.component == 'x11' && needs.x11.result == 'success') || (inputs.component != 'x11' && needs.build.result == 'success' && needs.focal.result == 'success')) }}
-    needs: [build, focal, x11]
+    if: ${{ !cancelled() && inputs.publish && github.ref == 'refs/heads/main' && ((inputs.component == 'browser' && needs.browser.result == 'success') || (inputs.component == 'x11' && needs.x11.result == 'success') || (inputs.component != 'x11' && inputs.component != 'browser' && needs.build.result == 'success' && needs.focal.result == 'success')) }}
+    needs: [build, focal, x11, browser]
     runs-on: ubuntu-24.04
     environment: native-signing
     steps:

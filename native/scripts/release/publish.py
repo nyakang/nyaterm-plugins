@@ -82,12 +82,10 @@ def publish(directory: Path, store, report=None):
     records = [(path, *release_record(path)) for path in packages]
     # Old clients deserialize a closed enum before checking host_version.
     # Never insert X11 into their shared index.
-    legacy = [item for item in records if item[2].get("component") != "x11"]
-    x11 = [item for item in records if item[2].get("component") == "x11"]
-    if legacy:
-        _publish_records(legacy, store, report, INDEX_KEY)
-    if x11:
-        _publish_records(x11, store, report, "native/v1/x11/index.json")
+    for component, index_key in [(None, INDEX_KEY), ("x11", "native/v1/x11/index.json"), ("browser", "native/v1/browser/index.json")]:
+        selected = [item for item in records if (item[2].get("component") == component if component else item[2].get("component") not in {"x11", "browser"})]
+        if selected:
+            _publish_records(selected, store, report, index_key)
 
 
 def _publish_records(records, store, report, index_key):

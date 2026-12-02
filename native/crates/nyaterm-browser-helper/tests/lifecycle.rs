@@ -1,0 +1,46 @@
+#![cfg(windows)]
+mod support;
+use nyaterm_native_protocol::browser::{
+    BrowserCommand, BrowserEvent, PROTOCOL_VERSION, PhysicalRect,
+};
+use std::path::Path;
+use std::time::{Duration, Instant};
+#[test]
+fn mismatched_handshake_reports_fatal_and_exits() {
+    let mut helper = support::Helper::spawn(
+        Path::new(env!("CARGO_BIN_EXE_nyaterm-browser-helper")),
+        "protocol",
+    );
+    helper
+        .send(BrowserCommand::Initialize {
+            protocol: PROTOCOL_VERSION + 1,
+            url: "https://example.test/".into(),
+            origin_url: "https://example.test/".into(),
+            rect: PhysicalRect::new(0, 0, 640, 480),
+            scale_milli: 1000,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rejected = false;
+    while Instant::now() < deadline {
+        rejected |= helper
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, BrowserEvent::Fatal { code, .. } if code == "protocol"));
+        if rejected && !helper.poll_exit() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(rejected);
+    assert!(!helper.poll_exit());
+}
+#[test]
+fn shutdown_before_initialization_is_bounded() {
+    let mut helper = support::Helper::spawn(
+        Path::new(env!("CARGO_BIN_EXE_nyaterm-browser-helper")),
+        "shutdown",
+    );
+    helper.shutdown();
+    assert!(helper.is_closed());
+}

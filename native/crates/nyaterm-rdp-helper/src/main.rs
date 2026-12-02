@@ -910,7 +910,13 @@ fn build_config(
     if rdpdr.is_none() && device_redirection_requested(&config.redirection) {
         eprintln!("RDP device redirection unavailable on this platform; continuing without RDPDR");
     }
-    let use_credssp = config.use_nla && config.password.is_some();
+    // CredSSP is a negotiation choice, not a function of whether a password is
+    // already in memory. Deriving it from `password.is_some()` silently downgraded
+    // every first connection without a saved secret to TLS-only; a host that
+    // requires NLA rejected that negotiation before the user could log in.
+    // Callers that explicitly want the server-side login screen must turn NLA
+    // off themselves.
+    let use_credssp = config.use_nla;
     let gfx_effective =
         graphics_pipeline_effective(config.display.graphics_pipeline, config.display.color_depth);
     // One line per connection, always: it is the only record that this process
@@ -2154,9 +2160,18 @@ fn classify_error(message: String, fallback: RdpErrorKind) -> RdpError {
     let lower = message.to_ascii_lowercase();
     let kind = if lower.contains("certificate rejected") {
         RdpErrorKind::CertificateRejected
+    } else if lower.contains("hybrid_required_by_server")
+        || lower.contains("requires enhanced rdp security")
+        || lower.contains("enhanced rdp security with credssp")
+    {
+        // "Enhanced RDP Security with CredSSP" is a server-side negotiation
+        // rejection: no credentials were checked yet. Match it before the
+        // generic CredSSP keyword so it is not reported as a bad password.
+        RdpErrorKind::Negotiation
     } else if lower.contains("authentication")
         || lower.contains("credssp")
         || lower.contains("logon")
+        || lower.contains("0xc000006d")
     {
         RdpErrorKind::Authentication
     } else if lower.contains("timed out") || lower.contains("timeout") {
@@ -2717,12 +2732,12 @@ mod tests {
 
     #[test]
     fn helper_preserves_authentication_and_certificate_policy_after_upgrade() {
-        for (use_nla, password_present) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for (use_nla, password) in [false, true].into_iter().flat_map(|use_nla| {
+            [None, Some(""), Some("test-password")].map(|password| (use_nla, password))
+        }) {
             let mut source = helper_config();
             source.use_nla = use_nla;
-            source.password = password_present.then(|| "test-password".into());
+            source.password = password.map(Into::into);
             let (output_tx, _output_rx) = mpsc::sync_channel(1);
             let (config, _, _) = build_config(
                 "session",
@@ -2731,14 +2746,8 @@ mod tests {
                 Arc::new(CertificateGate::default()),
             )
             .unwrap();
-            assert_eq!(
-                config.connector().enable_credssp,
-                use_nla && password_present
-            );
-            assert_eq!(
-                config.connector().enable_tls,
-                !(use_nla && password_present)
-            );
+            assert_eq!(config.connector().enable_credssp, use_nla);
+            assert_eq!(config.connector().enable_tls, !use_nla);
             assert_eq!(
                 config.certificate_validation(),
                 ironrdp_tls::CertificateValidation::Strict
@@ -2826,6 +2835,17 @@ mod tests {
             classify_error("CredSSP logon failed".to_string(), RdpErrorKind::Transport).kind,
             RdpErrorKind::Authentication
         );
+        // The real issue #1407 message contains "CredSSP" even though the server
+        // rejected the negotiation before any credential was checked.
+        assert_eq!(
+            classify_error(
+                "[negotiation failure] server requires Enhanced RDP Security with CredSSP"
+                    .to_string(),
+                RdpErrorKind::Transport,
+            )
+            .kind,
+            RdpErrorKind::Negotiation
+        );
         assert_eq!(
             classify_error(
                 "NLA negotiation handshake failed".to_string(),
@@ -2838,6 +2858,31 @@ mod tests {
             classify_error("channel closed".to_string(), RdpErrorKind::Session).kind,
             RdpErrorKind::Session
         );
+    }
+
+    #[test]
+    fn logon_failures_keep_their_category_inside_negotiation_context() {
+        for message in [
+            "NLA negotiation: STATUS_LOGON_FAILURE",
+            "[x224] CredSSP authentication failed",
+            "NLA failed: 0xc000006d",
+        ] {
+            assert_eq!(
+                classify_error(message.into(), RdpErrorKind::Protocol).kind,
+                RdpErrorKind::Authentication,
+                "{message}",
+            );
+        }
+        for message in [
+            "HYBRID_REQUIRED_BY_SERVER",
+            "server requires Enhanced RDP Security with CredSSP",
+        ] {
+            assert_eq!(
+                classify_error(message.into(), RdpErrorKind::Protocol).kind,
+                RdpErrorKind::Negotiation,
+                "{message}",
+            );
+        }
     }
 
     /// Stands in for IronRDP's session error: the cause is only reachable through the
