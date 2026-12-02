@@ -28,7 +28,7 @@ jobs:
     defaults:
       run:
         working-directory: native
-        shell: bash
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -45,7 +45,7 @@ jobs:
       - if: matrix.execute
         run: cargo test --locked --target "${{ matrix.target }}" -p nyaterm-native-protocol -p nyaterm-browser-helper
       - run: cargo build --locked --release --target "${{ matrix.target }}" -p nyaterm-browser-helper
-      - run: python scripts/release/components.py package --component browser --target "${{ matrix.target }}" --runtime windows-msvc --host-version "$HOST_VERSION" --archive target/browser-component.zip
+      - run: python scripts/release/components.py package --component browser --target "${{ matrix.target }}" --runtime windows-msvc --host-version "$env:HOST_VERSION" --archive target/browser-component.zip
       - uses: actions/upload-artifact@v4
         with:
           name: native-browser-${{ matrix.target }}
