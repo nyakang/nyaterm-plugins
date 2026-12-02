@@ -33,7 +33,7 @@ def verify(components, version):
         root = Path(temporary)
         index = root / "index.json"
         releases = []
-        indices = {INDEX.replace("/index.json", "/x11/index.json") if c == "x11" else INDEX for c in components}
+        indices = {INDEX.replace("/index.json", f"/{c}/index.json") if c in {"x11", "browser"} else INDEX for c in components}
         for url in sorted(indices):
             download(url, index, 4 * 1024 * 1024)
             envelope = json.loads(index.read_text(encoding="utf-8"))
@@ -41,7 +41,7 @@ def verify(components, version):
             catalog = json.loads(envelope["index"])
             if catalog["schema_version"] != 1: raise ValueError("unsupported index")
             for release in catalog["releases"]:
-                if (release["component"] == "x11") != (url != INDEX):
+                if (INDEX.replace("/index.json", f"/{release['component']}/index.json") if release["component"] in {"x11", "browser"} else INDEX) != url:
                     raise ValueError("component in incompatible public index")
                 if release["component"] in components and release["version"] == version:
                     releases.append(release)

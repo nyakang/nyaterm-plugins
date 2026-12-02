@@ -910,7 +910,13 @@ fn build_config(
     if rdpdr.is_none() && device_redirection_requested(&config.redirection) {
         eprintln!("RDP device redirection unavailable on this platform; continuing without RDPDR");
     }
-    let use_credssp = config.use_nla && config.password.is_some();
+    // CredSSP is a negotiation choice, not a function of whether a password is
+    // already in memory. Deriving it from `password.is_some()` silently downgraded
+    // every first connection without a saved secret to TLS-only; a host that
+    // requires NLA rejected that negotiation before the user could log in.
+    // Callers that explicitly want the server-side login screen must turn NLA
+    // off themselves.
+    let use_credssp = config.use_nla;
     let gfx_effective =
         graphics_pipeline_effective(config.display.graphics_pipeline, config.display.color_depth);
     // One line per connection, always: it is the only record that this process
@@ -2154,6 +2160,16 @@ fn classify_error(message: String, fallback: RdpErrorKind) -> RdpError {
     let lower = message.to_ascii_lowercase();
     let kind = if lower.contains("certificate rejected") {
         RdpErrorKind::CertificateRejected
+    } else if lower.contains("hybrid_required_by_server")
+        || lower.contains("requires enhanced rdp security")
+        || lower.contains("negotiat")
+        || lower.contains("nla")
+        || lower.contains("x224")
+    {
+        // "Enhanced RDP Security with CredSSP" is a server-side negotiation
+        // rejection: no credentials were checked yet. Match it before the
+        // generic CredSSP keyword so it is not reported as a bad password.
+        RdpErrorKind::Negotiation
     } else if lower.contains("authentication")
         || lower.contains("credssp")
         || lower.contains("logon")
@@ -2163,8 +2179,6 @@ fn classify_error(message: String, fallback: RdpErrorKind) -> RdpError {
         RdpErrorKind::Timeout
     } else if lower.contains("refused") {
         RdpErrorKind::ConnectionRefused
-    } else if lower.contains("negotiat") || lower.contains("nla") || lower.contains("x224") {
-        RdpErrorKind::Negotiation
     } else if lower.contains("tls") || lower.contains("rustls") || lower.contains("handshake") {
         RdpErrorKind::Tls
     } else if lower.contains("clipboard") || lower.contains("cliprdr") {
@@ -2731,14 +2745,8 @@ mod tests {
                 Arc::new(CertificateGate::default()),
             )
             .unwrap();
-            assert_eq!(
-                config.connector().enable_credssp,
-                use_nla && password_present
-            );
-            assert_eq!(
-                config.connector().enable_tls,
-                !(use_nla && password_present)
-            );
+            assert_eq!(config.connector().enable_credssp, use_nla);
+            assert_eq!(config.connector().enable_tls, !use_nla);
             assert_eq!(
                 config.certificate_validation(),
                 ironrdp_tls::CertificateValidation::Strict
@@ -2825,6 +2833,17 @@ mod tests {
         assert_eq!(
             classify_error("CredSSP logon failed".to_string(), RdpErrorKind::Transport).kind,
             RdpErrorKind::Authentication
+        );
+        // The real issue #1407 message contains "CredSSP" even though the server
+        // rejected the negotiation before any credential was checked.
+        assert_eq!(
+            classify_error(
+                "[negotiation failure] server requires Enhanced RDP Security with CredSSP"
+                    .to_string(),
+                RdpErrorKind::Transport,
+            )
+            .kind,
+            RdpErrorKind::Negotiation
         );
         assert_eq!(
             classify_error(

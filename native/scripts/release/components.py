@@ -18,7 +18,7 @@ except ModuleNotFoundError:
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-IDS = ("android", "rdp", "vnc", "spice", "x11")
+IDS = ("android", "rdp", "vnc", "spice", "x11", "browser")
 PLATFORMS = {
     ("x86_64-pc-windows-msvc", "windows-msvc"),
     ("aarch64-pc-windows-msvc", "windows-msvc"),
@@ -35,6 +35,8 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?
 
 
 def component_platforms(component):
+    if component == "browser":
+        return {(target, runtime) for target, runtime in PLATFORMS if "windows" in target}
     return {("x86_64-pc-windows-msvc", "windows-msvc")} if component == "x11" else PLATFORMS
 
 
@@ -44,7 +46,7 @@ def digest(data: bytes) -> str:
 
 def ipc_version(component: str) -> int:
     source = ROOT / "crates/nyaterm-native-protocol/src"
-    path = source / ({"android": "android/ipc.rs", "spice": "spice/protocol.rs", "x11": "x11.rs"}.get(component, "protocol.rs"))
+    path = source / ({"android": "android/ipc.rs", "spice": "spice/protocol.rs", "x11": "x11.rs", "browser": "browser/mod.rs"}.get(component, "protocol.rs"))
     name = "X11_PROTOCOL_VERSION" if component == "x11" else "SPICE_PROTOCOL_VERSION" if component == "spice" else "VNC_PROTOCOL_VERSION" if component == "vnc" else "PROTOCOL_VERSION"
     return int(re.search(rf"pub const {name}: u(?:16|32) = ([0-9]+);", path.read_text(encoding="utf-8"))[1])
 
@@ -59,7 +61,7 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("invalid component platform")
     if manifest["component"] == "x11" and (manifest["target"], manifest["runtime"]) != ("x86_64-pc-windows-msvc", "windows-msvc"):
         raise ValueError("unsupported X11 platform")
-    if (manifest["target"], manifest["runtime"]) not in PLATFORMS:
+    if (manifest["target"], manifest["runtime"]) not in component_platforms(manifest["component"]):
         raise ValueError("unsupported native runtime")
     entry = "nyaterm-" + manifest["component"] + "-helper" + (".exe" if "windows" in manifest["target"] else "")
     if manifest["entry"] != entry or entry not in manifest["files"] or not 1 <= len(manifest["files"]) <= 4096:
