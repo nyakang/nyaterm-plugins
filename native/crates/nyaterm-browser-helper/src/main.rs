@@ -1,10 +1,10 @@
 //! Entry point: wire stdin to a UI thread that owns the webview.
 //!
-//! Two threads by design. WebView2 objects are apartment-bound, so everything
+//! WebView2 objects are apartment-bound, so everything
 //! that touches the controller — commands and callbacks alike — has to happen on
-//! one thread that also pumps messages. The main thread therefore does nothing
-//! but read frames, which keeps a slow or blocking stdin from ever stalling the
-//! compositor.
+//! one thread that also pumps messages. A separate thread reads stdin, while
+//! the main thread waits for the UI to finish and exits the process. A fatal UI
+//! failure can therefore exit even while the parent keeps its command pipe open.
 
 mod args;
 mod emitter;

@@ -76,7 +76,18 @@ pub fn run(args: Args) -> i32 {
     };
 
     match ready_rx.recv_timeout(READY_TIMEOUT) {
-        Ok(thread_id) => read_commands(command_tx, thread_id),
+        Ok(thread_id) => {
+            // Stdin may remain open after a fatal UI error. Keep its blocking
+            // reader detached; the main thread joins the UI and process exit
+            // closes the reader even when the parent sends no more commands.
+            if thread::Builder::new()
+                .name("nyaterm-browser-stdin".into())
+                .spawn(move || read_commands(command_tx, thread_id))
+                .is_err()
+            {
+                return 4;
+            }
+        }
         Err(_) => {
             eprintln!("nyaterm-browser-helper: the UI thread did not become ready");
             return 4;
