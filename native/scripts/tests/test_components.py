@@ -15,6 +15,13 @@ import prepare_android
 
 
 class ComponentsTests(unittest.TestCase):
+    def test_browser_platforms_and_ipc_are_independent(self):
+        self.assertEqual(components.component_platforms("browser"), {
+            ("x86_64-pc-windows-msvc", "windows-msvc"),
+            ("aarch64-pc-windows-msvc", "windows-msvc"),
+        })
+        self.assertEqual(components.ipc_version("browser"), 2)
+
     def test_universal_adb_cannot_hide_a_higher_macos_requirement(self):
         import struct
         with tempfile.TemporaryDirectory() as temporary:
