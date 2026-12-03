@@ -64,6 +64,11 @@ impl State {
             if !pending.timed_out && now >= pending.deadline {
                 pending.timed_out = true;
                 self.retry = None;
+                if pending.epoch == self.epoch {
+                    // Navigation activity cannot reopen the timed-out episode.
+                    // An older request must not consume a new episode's budget.
+                    self.attempts = 3;
+                }
                 // Keep the token until the callback arrives. Retrying now could
                 // overlap an operation still executing in WebView2.
                 return Some(Action::Inspect);
@@ -103,7 +108,9 @@ impl State {
             self.retry = None;
         } else if pending.epoch != self.epoch {
             self.retry = Some(now);
-        } else if !pending.timed_out && self.attempts < 3 {
+        } else if pending.timed_out {
+            self.retry = None;
+        } else if self.attempts < 3 {
             let delay = if self.attempts == 1 {
                 Duration::from_millis(200)
             } else {
@@ -222,5 +229,45 @@ mod tests {
         state.completed(next, Some(true), later);
         assert_eq!(state.next(later), None);
         assert_eq!(state.deadline(), None);
+    }
+
+    #[test]
+    fn timed_out_episode_stays_stopped_after_navigation_and_late_failure() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.desire(true, now);
+        let token = request(&mut state, now);
+        let later = now + Duration::from_secs(2);
+        assert_eq!(state.next(later), Some(Action::Inspect));
+        state.activity(later);
+        assert_eq!(state.deadline(), None);
+        state.completed(token, Some(false), later);
+        state.activity(later);
+        assert_eq!(state.next(later), None);
+        assert_eq!(state.deadline(), None);
+        state.desire(false, later);
+        state.desire(true, later);
+        assert_ne!(request(&mut state, later), token);
+    }
+
+    #[test]
+    fn an_old_request_timing_out_preserves_the_new_hidden_episodes_retry_budget() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.desire(true, now);
+        let old = request(&mut state, now);
+        state.desire(false, now);
+        assert_eq!(state.next(now), Some(Action::Resume));
+        state.desire(true, now);
+        let later = now + Duration::from_secs(2);
+        assert_eq!(state.next(later), Some(Action::Inspect));
+        state.activity(later);
+        assert_eq!(state.next(later), None);
+        state.completed(old, Some(false), later);
+        let current = request(&mut state, later);
+        state.completed(current, Some(false), later);
+        let retry_at = later + Duration::from_millis(200);
+        assert_eq!(state.deadline(), Some(retry_at));
+        assert_ne!(request(&mut state, retry_at), current);
     }
 }
