@@ -99,16 +99,29 @@ class ComponentsTests(unittest.TestCase):
             merge(index, [{**first, "sha256": "b" * 64}])
         self.assertEqual(len(merge(index, [{**first, "runtime": "glibc-2.31"}])["releases"]), 2)
 
-    def test_musl_platforms_are_admitted_but_spice_is_carved_out(self):
-        platforms = components.component_platforms
-        self.assertIn(("x86_64-unknown-linux-musl", "musl"), platforms("vnc"))
-        self.assertIn(("aarch64-unknown-linux-musl", "musl"), platforms("rdp"))
-        self.assertIn(("aarch64-unknown-linux-musl", "musl"), platforms("android"))
-        # SPICE bundles dlopened glibc libraries; it must never be asked to ship
-        # a musl build.
-        self.assertNotIn(("x86_64-unknown-linux-musl", "musl"), platforms("spice"))
-        self.assertNotIn(("aarch64-unknown-linux-musl", "musl"), platforms("spice"))
-        self.assertIn(("x86_64-unknown-linux-gnu", "glibc-2.35"), platforms("spice"))
+    def test_publication_requires_only_platforms_built_by_the_release_workflow(self):
+        common = {
+            ("x86_64-pc-windows-msvc", "windows-msvc"),
+            ("aarch64-pc-windows-msvc", "windows-msvc"),
+            ("x86_64-apple-darwin", "macos"),
+            ("aarch64-apple-darwin", "macos"),
+            ("x86_64-unknown-linux-gnu", "glibc-2.35"),
+            ("aarch64-unknown-linux-gnu", "glibc-2.35"),
+            ("x86_64-unknown-linux-gnu", "glibc-2.31"),
+        }
+        for component in ("android", "spice", "rdp", "vnc"):
+            with self.subTest(component=component):
+                expected = common | ({("x86_64-unknown-linux-musl", "musl")}
+                                     if component in {"rdp", "vnc"} else set())
+                self.assertEqual(components.component_platforms(component), expected)
+
+    def test_android_manifest_rejects_musl_with_bundled_glibc_resources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "nyaterm-android-helper").write_bytes(b"fixture")
+            with self.assertRaises(ValueError):
+                write_package(root, root / "component.zip", "android", "1.0.1",
+                              ">=2.0.8, <3", "x86_64-unknown-linux-musl", "musl", "a" * 40)
 
     def test_musl_runtime_requires_fully_static_helper(self):
         # A PIE with a PT_INTERP must be rejected as musl, and accepted as its

@@ -36,19 +36,17 @@ PUBLIC_KEY = Path(__file__).with_name("updater-public-key.txt")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
-MUSL = {"musl"}
-
-
 def component_platforms(component):
-    # SPICE bundles dlopened glibc libraries and cannot run on musl; the other
-    # components get the full matrix (including the musl entries).
+    # This is the required publication matrix, not every architecture the
+    # manifest format can describe. Keep it aligned with native-components.yml.
     if component == "browser":
         return {(target, runtime) for target, runtime in PLATFORMS if "windows" in target}
     if component == "x11":
         return {("x86_64-pc-windows-msvc", "windows-msvc")}
-    if component == "spice":
-        return {(target, runtime) for target, runtime in PLATFORMS if runtime not in MUSL}
-    return PLATFORMS
+    # SPICE bundles glibc libraries and Android bundles a glibc adb. The musl
+    # build currently produces only x86_64 RDP/VNC packages.
+    return {(target, runtime) for target, runtime in PLATFORMS
+            if runtime != "musl" or (component in {"rdp", "vnc"} and target == "x86_64-unknown-linux-musl")}
 
 
 def digest(data: bytes) -> str:
