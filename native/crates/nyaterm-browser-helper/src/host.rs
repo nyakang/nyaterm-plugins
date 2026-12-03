@@ -7,7 +7,7 @@
 
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, FrameError, PROTOCOL_VERSION, PhysicalRect, read_frame,
@@ -19,7 +19,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostQuitMessage, PostThreadMessageW, SetTimer,
+    DispatchMessageW, GetMessageW, KillTimer, MSG, PostQuitMessage, PostThreadMessageW, SetTimer,
     TranslateMessage, WM_APP, WM_TIMER,
 };
 
@@ -32,6 +32,7 @@ use crate::window::Container;
 /// several of these, so a wedged webview process is replaced instead of leaving
 /// a dead rectangle in the layout.
 const HEARTBEAT_TIMER: usize = 1;
+const SUSPENSION_TIMER: usize = 2;
 const HEARTBEAT_INTERVAL_MS: u32 = 5_000;
 
 /// How long the reader waits for the UI thread before giving up.
@@ -138,6 +139,7 @@ struct Session {
     rect: PhysicalRect,
     scale_milli: u32,
     visible: bool,
+    suspension_timer: Option<Instant>,
 }
 
 impl Session {
@@ -152,6 +154,7 @@ impl Session {
             rect: FALLBACK_BOUNDS,
             scale_milli: 1000,
             visible: true,
+            suspension_timer: None,
         }
     }
 
@@ -187,6 +190,7 @@ impl Session {
                     }
                 }
             }
+            self.drive_suspension();
             // A closed stdout means nobody will read another event; keeping the
             // process alive would just leak a browser.
             if self.emit.failed() {
@@ -207,6 +211,9 @@ impl Session {
                 self.emit.send(BrowserEvent::Heartbeat);
                 continue;
             }
+            if message.message == WM_TIMER && message.wParam.0 == SUSPENSION_TIMER {
+                continue;
+            }
             if message.message == WM_APP {
                 continue;
             }
@@ -217,6 +224,31 @@ impl Session {
         }
         self.close();
         0
+    }
+
+    fn drive_suspension(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            view.drive_suspension();
+        }
+        let deadline = self.view.as_ref().and_then(View::suspension_deadline);
+        if self.suspension_timer == deadline {
+            return;
+        }
+        self.suspension_timer = deadline;
+        if let Some(anchor) = &self.anchor {
+            unsafe {
+                let _ = KillTimer(Some(anchor.hwnd()), SUSPENSION_TIMER);
+                if let Some(deadline) = deadline {
+                    let delay = deadline.saturating_duration_since(std::time::Instant::now());
+                    SetTimer(
+                        Some(anchor.hwnd()),
+                        SUSPENSION_TIMER,
+                        delay.as_millis().clamp(1, u32::MAX as u128) as u32,
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     fn apply(&mut self, command: BrowserCommand) -> Outcome {
@@ -257,18 +289,13 @@ impl Session {
                 }
                 if let Some(view) = self.view.as_mut() {
                     view.set_visible(visible);
-                    view.set_suspended(!visible);
                 }
-                self.emit.send(BrowserEvent::Suspended {
-                    suspended: !visible,
-                });
                 Outcome::Continue
             }
             BrowserCommand::SetSuspended { suspended } => {
                 if let Some(view) = self.view.as_mut() {
                     view.set_suspended(suspended);
                 }
-                self.emit.send(BrowserEvent::Suspended { suspended });
                 Outcome::Continue
             }
             BrowserCommand::Navigate { url } => {
