@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing = "0.1"
 url = "=2.5.8"
 uuid = { version = "1", features = ["v4", "serde"] }
-vnc = { package = "vnc-rs", git = "https://github.com/nyakang/vnc-rs", rev = "3edddb2b7a5c5f9dad4ca329a5cc06a997db4dcf" }
+vnc = { package = "vnc-rs", git = "https://github.com/nyakang/vnc-rs", rev = "2f0a835baf62d4fdd7a1ba1108165469360147a3" }
 zeroize = "1"
 
 [patch.crates-io]
