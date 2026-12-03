@@ -1,5 +1,6 @@
 use std::io;
 use std::io::{BufWriter, Write as _};
+use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock,
@@ -11,7 +12,11 @@ use std::time::{Duration, Instant};
 
 use ironrdp_cfg::AudioMode as IronAudioMode;
 use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination, DriveRedirection};
-use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
+#[cfg(test)]
+use ironrdp_client::output_channel::output_channel;
+use ironrdp_client::output_channel::{
+    OutputEventReceiver, OutputPixelLease, output_channel_with_pixel_budget,
+};
 use ironrdp_client::rdp::{
     AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent as IronInput, RdpInputSender,
     RdpOutputEvent, RdpdrBackendFactory,
@@ -42,6 +47,8 @@ use x509_cert::der::Decode as _;
 mod client_name;
 mod clipboard;
 mod connection_diagnostics;
+mod output;
+use output::{OutputReceiver, OutputSender};
 
 use client_name::resolve_client_name;
 use clipboard::ClipboardBridge;
@@ -53,6 +60,10 @@ const STDOUT_BUFFER_BYTES: usize = 256 * 1024;
 enum Outbound {
     Control(Box<RdpControlMessage>),
     Packet(Packet),
+    BudgetedPacket {
+        packet: Packet,
+        lease: Option<OutputPixelLease>,
+    },
 }
 
 impl Outbound {
@@ -291,7 +302,7 @@ async fn receive_control(
 }
 
 async fn run(provider_error: Option<String>) -> anyhow::Result<()> {
-    let (output_tx, output_rx) = mpsc::sync_channel(1);
+    let (output_tx, output_rx) = output::channel_with_limits(64, 1);
     let writer = spawn_stdout_writer(output_rx)?;
     let (control_tx, mut control_rx) =
         tokio_mpsc::unbounded_channel::<io::Result<RdpControlMessage>>();
@@ -412,7 +423,11 @@ async fn run(provider_error: Option<String>) -> anyhow::Result<()> {
                     output_tx.clone(),
                     connection_gate.clone(),
                 )?;
-                let (rdp_output_tx, rdp_output_rx) = output_channel(64);
+                let (rdp_output_tx, rdp_output_rx) = output_channel_with_pixel_budget(
+                    64,
+                    NonZeroU32::new(64 * 1024 * 1024).expect("pixel budget is nonzero"),
+                );
+                let pixel_metrics = rdp_output_tx.clone();
                 let rdpdr_attached = rdpdr.is_some();
                 let mut client =
                     RdpClient::new(iron_config, rdp_output_tx).with_desktop_update_boundaries();
@@ -441,6 +456,13 @@ async fn run(provider_error: Option<String>) -> anyhow::Result<()> {
                                     .build()
                                     .expect("failed to create IronRDP runtime");
                                 runtime.block_on(client.run());
+                                if ipc_metrics_enabled() {
+                                    let metrics = pixel_metrics.pixel_budget_snapshot();
+                                    eprintln!(
+                                        "RDP decoded output current_bytes={} peak_bytes={} blocked_waits={}",
+                                        metrics.current_bytes, metrics.peak_bytes, metrics.blocked_waits,
+                                    );
+                                }
                             }));
                             if let Err(payload) = result {
                                 report_ironrdp_panic(
@@ -608,7 +630,7 @@ async fn run(provider_error: Option<String>) -> anyhow::Result<()> {
                         message: None,
                     },
                 )?;
-                if let Some(sender) = iron_input.take() {
+                if let Some(sender) = iron_input.as_ref() {
                     // Bypasses the bounded input queue on purpose: a full queue must
                     // not be able to stop a disconnect from being requested.
                     sender.request_graceful_close();
@@ -622,8 +644,16 @@ async fn run(provider_error: Option<String>) -> anyhow::Result<()> {
                         let _ = task.join();
                     }
                 }
-                if let Some(task) = output_task.take() {
-                    let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+                if let Some(sender) = iron_input.take() {
+                    sender.request_close();
+                }
+                if let Some(mut task) = output_task.take()
+                    && tokio::time::timeout(Duration::from_millis(50), &mut task)
+                        .await
+                        .is_err()
+                {
+                    task.abort();
+                    let _ = task.await;
                 }
                 send_control(
                     &output_tx,
@@ -656,7 +686,11 @@ async fn run(provider_error: Option<String>) -> anyhow::Result<()> {
         bridge.stop();
     }
     if let Some(sender) = iron_input {
-        sender.request_graceful_close();
+        sender.request_close();
+    }
+    if let Some(task) = output_task {
+        task.abort();
+        let _ = task.await;
     }
     drop(output_tx);
     let _ = reader.join();
@@ -672,40 +706,59 @@ async fn run(provider_error: Option<String>) -> anyhow::Result<()> {
 /// boundaries flush immediately, even if more pixels are already queued, so the
 /// application can present a complete update while the producer stays busy.
 fn spawn_stdout_writer(
-    output_rx: mpsc::Receiver<Outbound>,
+    output_rx: OutputReceiver,
 ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
     thread::Builder::new()
         .name("nyaterm-rdp-stdout".to_string())
         .spawn(move || {
             let mut stdout = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, io::stdout().lock());
-            while let Ok(outbound) = output_rx.recv() {
-                write_outbound(&mut stdout, outbound)?;
-                loop {
-                    match output_rx.try_recv() {
-                        Ok(outbound) => write_outbound(&mut stdout, outbound)?,
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => return stdout.flush(),
+            let mut pending_leases = Vec::new();
+            let result = (|| {
+                while let Ok(outbound) = output_rx.recv() {
+                    write_outbound(&mut stdout, outbound, &mut pending_leases)?;
+                    while let Ok(outbound) = output_rx.try_recv() {
+                        write_outbound(&mut stdout, outbound, &mut pending_leases)?;
                     }
+                    stdout.flush()?;
+                    pending_leases.clear();
                 }
-                stdout.flush()?;
-            }
-            stdout.flush()
+                stdout.flush()
+            })();
+            // BufWriter may attempt one final flush while dropping after an I/O error.
+            // Keep every lease until that writer and its bounded scratch are gone.
+            drop(stdout);
+            drop(pending_leases);
+            result
         })
 }
 
-fn write_outbound(writer: &mut impl io::Write, outbound: Outbound) -> io::Result<()> {
+fn write_outbound(
+    writer: &mut impl io::Write,
+    outbound: Outbound,
+    pending_leases: &mut Vec<OutputPixelLease>,
+) -> io::Result<()> {
     let started = ipc_metrics_enabled().then(Instant::now);
     let complete = matches!(
         &outbound,
         Outbound::Control(message) if matches!(**message, RdpControlMessage::FrameUpdateComplete { .. })
     );
+    let heartbeat = matches!(
+        &outbound,
+        Outbound::Control(message) if matches!(**message, RdpControlMessage::Pong { .. })
+    );
     let packet = match outbound {
         Outbound::Control(message) => encode_control(&message)?,
         Outbound::Packet(packet) => packet,
+        Outbound::BudgetedPacket { packet, lease } => {
+            // The caller retains leases through the flush, including partial-write errors.
+            pending_leases.extend(lease);
+            packet
+        }
     };
     write_packet_into(writer, &packet)?;
-    if complete {
+    if complete || heartbeat {
         writer.flush()?;
+        pending_leases.clear();
     }
     if let Some(started) = started {
         eprintln!(
@@ -723,10 +776,15 @@ fn ipc_metrics_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("NYATERM_RDP_METRICS").as_deref() == Ok("1"))
 }
 
-fn send_desktop_packet(output_tx: &mpsc::SyncSender<Outbound>, packet: Packet) -> io::Result<()> {
+async fn send_desktop_packet(
+    output_tx: &OutputSender,
+    packet: Packet,
+    lease: Option<OutputPixelLease>,
+) -> io::Result<()> {
     let started = ipc_metrics_enabled().then(Instant::now);
     output_tx
-        .send(Outbound::Packet(packet))
+        .send_async(Outbound::BudgetedPacket { packet, lease })
+        .await
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "RDP stdout writer stopped"))?;
     if let Some(started) = started {
         eprintln!("RDP output queue wait_us={}", started.elapsed().as_micros());
@@ -746,7 +804,8 @@ fn spawn_stdin_reader(
                     .and_then(|packet| packet.map(|packet| decode_control(&packet)).transpose())
                 {
                     Ok(Some(message)) => {
-                        if control_tx.send(Ok(message)).is_err() {
+                        let disconnect = matches!(message, RdpControlMessage::Disconnect { .. });
+                        if control_tx.send(Ok(message)).is_err() || disconnect {
                             break;
                         }
                     }
@@ -769,7 +828,7 @@ type BuiltRdpConfig = (
 fn build_config(
     session_id: &str,
     config: &RdpSessionConfig,
-    output_tx: mpsc::SyncSender<Outbound>,
+    output_tx: OutputSender,
     certificate_gate: Arc<CertificateGate>,
 ) -> anyhow::Result<BuiltRdpConfig> {
     let destination = Destination::from_parts(config.host.clone(), config.port);
@@ -1297,12 +1356,15 @@ struct DesktopPayload {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    // Return budget only after the associated allocation drops.
+    pixel_lease: Option<OutputPixelLease>,
 }
 
 #[derive(Debug)]
 struct PreparedDesktopUpdate {
     reset: Option<(u64, u32, u32)>,
     frame: RdpFrameEvent,
+    pixel_lease: Option<OutputPixelLease>,
 }
 
 #[derive(Default)]
@@ -1384,6 +1446,7 @@ impl DesktopOutputState {
             && payload.width == payload.framebuffer_width
             && payload.height == payload.framebuffer_height;
         Ok(PreparedDesktopUpdate {
+            pixel_lease: payload.pixel_lease,
             reset,
             frame: RdpFrameEvent::Bitmap {
                 epoch: self.epoch,
@@ -1401,7 +1464,11 @@ impl DesktopOutputState {
 }
 
 fn desktop_update_payload(update: DesktopUpdate) -> Result<DesktopPayload, &'static str> {
-    let (buffer, framebuffer_width, framebuffer_height, region) = update.into_parts();
+    let (buffer, framebuffer_width, framebuffer_height, region, pixel_lease) =
+        update.into_parts_with_lease();
+    if pixel_lease.is_some() && buffer.len().saturating_mul(4) > 4 * 1024 * 1024 {
+        return Err("budgeted desktop stripe exceeds conversion scratch limit");
+    }
     let width = region
         .right
         .checked_sub(region.left)
@@ -1413,6 +1480,7 @@ fn desktop_update_payload(update: DesktopUpdate) -> Result<DesktopPayload, &'sta
         .and_then(|height| height.checked_add(1))
         .ok_or("desktop update height overflowed")?;
     Ok(DesktopPayload {
+        pixel_lease,
         framebuffer_width: u32::from(framebuffer_width.get()),
         framebuffer_height: u32::from(framebuffer_height.get()),
         x: u32::from(region.left),
@@ -1429,6 +1497,7 @@ fn full_image_payload(
     height: u16,
 ) -> Result<DesktopPayload, &'static str> {
     Ok(DesktopPayload {
+        pixel_lease: None,
         framebuffer_width: u32::from(width),
         framebuffer_height: u32::from(height),
         x: 0,
@@ -1443,9 +1512,9 @@ fn full_image_payload(
     clippy::too_many_arguments,
     reason = "forwards one complete desktop state transition"
 )]
-fn forward_desktop_update(
+async fn forward_desktop_update(
     session_id: &str,
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     input_tx: &RdpInputSender,
     desktop: &mut DesktopOutputState,
     connected: &mut bool,
@@ -1506,28 +1575,45 @@ fn forward_desktop_update(
         )?;
     }
 
-    send_desktop_frame(session_id, prepared.frame, output_tx, FRAME_PAYLOAD_LIMIT).map_err(
-        |error| {
-            let kind = if error.kind() == io::ErrorKind::OutOfMemory {
-                RdpErrorKind::ResourceExhausted
-            } else {
-                RdpErrorKind::Protocol
-            };
-            let _ = output_tx.send(Outbound::control(RdpControlMessage::Error {
-                session_id: session_id.to_string(),
-                error: RdpError::new(kind, error.to_string()),
-                fatal: true,
-            }));
-            input_tx.request_close();
-        },
+    send_desktop_frame_with_lease(
+        session_id,
+        prepared.frame,
+        output_tx,
+        FRAME_PAYLOAD_LIMIT,
+        prepared.pixel_lease,
     )
+    .await
+    .map_err(|error| {
+        let kind = if error.kind() == io::ErrorKind::OutOfMemory {
+            RdpErrorKind::ResourceExhausted
+        } else {
+            RdpErrorKind::Protocol
+        };
+        let _ = output_tx.send(Outbound::control(RdpControlMessage::Error {
+            session_id: session_id.to_string(),
+            error: RdpError::new(kind, error.to_string()),
+            fatal: true,
+        }));
+        input_tx.request_close();
+    })
 }
 
-fn send_desktop_frame(
+#[cfg(test)]
+async fn send_desktop_frame(
     session_id: &str,
     frame: RdpFrameEvent,
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     payload_limit: usize,
+) -> io::Result<()> {
+    send_desktop_frame_with_lease(session_id, frame, output_tx, payload_limit, None).await
+}
+
+async fn send_desktop_frame_with_lease(
+    session_id: &str,
+    frame: RdpFrameEvent,
+    output_tx: &OutputSender,
+    payload_limit: usize,
+    pixel_lease: Option<OutputPixelLease>,
 ) -> io::Result<()> {
     let RdpFrameEvent::Bitmap {
         epoch,
@@ -1569,7 +1655,7 @@ fn send_desktop_frame(
                 pixels,
             },
         )?;
-        return send_desktop_packet(output_tx, packet);
+        return send_desktop_packet(output_tx, packet, pixel_lease).await;
     }
     let row_bytes = width as usize * 4;
     if row_bytes == 0 {
@@ -1611,7 +1697,7 @@ fn send_desktop_frame(
                 pixels: chunk.into(),
             },
         )?;
-        send_desktop_packet(output_tx, packet)?;
+        send_desktop_packet(output_tx, packet, pixel_lease.clone()).await?;
         row += rows;
     }
     Ok(())
@@ -1619,7 +1705,7 @@ fn send_desktop_frame(
 
 fn forward_desktop_complete(
     session_id: &str,
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     input_tx: &RdpInputSender,
     desktop: &mut DesktopOutputState,
     frame_update_complete: bool,
@@ -1648,7 +1734,7 @@ fn forward_desktop_complete(
 async fn forward_output(
     session_id: String,
     mut receiver: OutputEventReceiver,
-    output_tx: mpsc::SyncSender<Outbound>,
+    output_tx: OutputSender,
     input_tx: RdpInputSender,
     certificate_gate: Arc<CertificateGate>,
     connection_timeout: Duration,
@@ -1736,17 +1822,20 @@ async fn forward_output(
                 desktop.connection_reset();
                 Ok(())
             }
-            RdpOutputEvent::DesktopUpdate(update) => forward_desktop_update(
-                &session_id,
-                &output_tx,
-                &input_tx,
-                &mut desktop,
-                &mut connected,
-                &cursor_shape,
-                cursor_position,
-                cursor_visible,
-                desktop_update_payload(update),
-            ),
+            RdpOutputEvent::DesktopUpdate(update) => {
+                forward_desktop_update(
+                    &session_id,
+                    &output_tx,
+                    &input_tx,
+                    &mut desktop,
+                    &mut connected,
+                    &cursor_shape,
+                    cursor_position,
+                    cursor_visible,
+                    desktop_update_payload(update),
+                )
+                .await
+            }
             // Keep the complete-image path so a future IronRDP configuration regression does
             // not silently discard every frame. The normal path uses `DesktopUpdate` above.
             RdpOutputEvent::DesktopUpdateComplete => forward_desktop_complete(
@@ -1771,6 +1860,7 @@ async fn forward_output(
                 cursor_visible,
                 full_image_payload(buffer, width.get(), height.get()),
             )
+            .await
             .and_then(|()| {
                 forward_desktop_complete(
                     &session_id,
@@ -2047,7 +2137,7 @@ fn secure_attention_input(state: &InputDatabase) -> SmallVec<[FastPathInputEvent
 }
 
 fn send_cursor(
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     session_id: &str,
     cursor: &RemoteCursorEvent,
 ) -> Result<(), ()> {
@@ -2250,17 +2340,14 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     chain
 }
 
-fn send_control(
-    output_tx: &mpsc::SyncSender<Outbound>,
-    message: RdpControlMessage,
-) -> anyhow::Result<()> {
+fn send_control(output_tx: &OutputSender, message: RdpControlMessage) -> anyhow::Result<()> {
     output_tx
         .send(Outbound::control(message))
         .map_err(|_| anyhow::anyhow!("RDP stdout writer stopped"))
 }
 
 fn send_error(
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     session_id: &str,
     kind: RdpErrorKind,
     message: &str,
@@ -2277,7 +2364,7 @@ fn send_error(
 }
 
 fn report_ironrdp_panic(
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     session_id: &str,
     payload: Box<dyn std::any::Any + Send>,
 ) {
@@ -2302,6 +2389,7 @@ fn report_ironrdp_panic(
 
 #[cfg(test)]
 mod tests {
+    use crate::output;
     use nyaterm_remote_desktop::RdpCertificateResponse;
     use std::io;
     use std::num::NonZeroU16;
@@ -2341,7 +2429,7 @@ mod tests {
         // oracle: CONTRACT.rdp-redirection.md, target identity and independent trust.
         let gate = Arc::new(CertificateGate::default());
         gate.redirection_enabled.store(true, Ordering::Release);
-        let (output, receiver) = mpsc::sync_channel(4);
+        let (output, receiver) = output::channel(4);
         let (config, _, _) =
             build_config("session", &helper_config(), output, gate.clone()).unwrap();
         let worker = tokio::spawn(async move {
@@ -2392,7 +2480,7 @@ mod tests {
         // oracle: CONTRACT.rdp-redirection.md, closing invalidates pending work.
         let gate = Arc::new(CertificateGate::default());
         gate.redirection_enabled.store(true, Ordering::Release);
-        let (output, receiver) = mpsc::sync_channel(1);
+        let (output, receiver) = output::channel(1);
         let (config, _, _) =
             build_config("session", &helper_config(), output, gate.clone()).unwrap();
         gate.cancel();
@@ -2414,7 +2502,7 @@ mod tests {
     fn cancelling_certificate_delivery_releases_a_full_output_queue() {
         // oracle: CONTRACT.rdp-redirection.md, cancellation bounds the entire certificate request.
         let gate = Arc::new(CertificateGate::default());
-        let (output, _receiver) = mpsc::sync_channel(1);
+        let (output, _receiver) = output::channel(1);
         output
             .send(Outbound::control(RdpControlMessage::Pong { sequence: 1 }))
             .unwrap();
@@ -2458,7 +2546,7 @@ mod tests {
     #[test]
     fn cancelling_certificate_prompt_wakes_waiter_and_rejects_late_reply() {
         let gate = Arc::new(CertificateGate::default());
-        let (output, receiver) = mpsc::sync_channel(1);
+        let (output, receiver) = output::channel(1);
         let (config, _, _) =
             build_config("session", &helper_config(), output, gate.clone()).unwrap();
         let callback = config.certificate_validation_callback().unwrap().clone();
@@ -2546,7 +2634,7 @@ mod tests {
 
     #[test]
     fn default_redirection_enables_only_the_clipboard() {
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = output::channel(1);
         let (config, clipboard, rdpdr) = build_config(
             "session",
             &helper_config(),
@@ -2583,7 +2671,7 @@ mod tests {
             clipboard: false,
             audio: RdpAudioMode::Local,
         };
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = output::channel(1);
         let (config, clipboard, rdpdr) = build_config(
             "session",
             &source,
@@ -2618,7 +2706,7 @@ mod tests {
     fn remote_audio_leaves_playback_on_the_server() {
         let mut source = helper_config();
         source.redirection.audio = RdpAudioMode::Remote;
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = output::channel(1);
         let (config, _, _) = build_config(
             "session",
             &source,
@@ -2691,7 +2779,7 @@ mod tests {
 
     #[test]
     fn helper_reports_the_resolved_system_client_name() {
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = output::channel(1);
         let (config, _, _) = build_config(
             "session",
             &helper_config(),
@@ -2704,7 +2792,7 @@ mod tests {
 
     #[test]
     fn helper_keeps_graphics_pipeline_opted_out_by_default() {
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = output::channel(1);
         let (config, _, _) = build_config(
             "session",
             &helper_config(),
@@ -2723,7 +2811,7 @@ mod tests {
             let mut source = helper_config();
             source.use_nla = use_nla;
             source.password = password_present.then(|| "test-password".into());
-            let (output_tx, _output_rx) = mpsc::sync_channel(1);
+            let (output_tx, _output_rx) = output::channel(1);
             let (config, _, _) = build_config(
                 "session",
                 &source,
@@ -2753,7 +2841,7 @@ mod tests {
 
     #[test]
     fn certificate_exception_is_scoped_to_the_configured_endpoint() {
-        let (output_tx, output_rx) = mpsc::sync_channel(1);
+        let (output_tx, output_rx) = output::channel(1);
         let gate = Arc::new(CertificateGate::default());
         let (config, _, _) =
             build_config("session", &helper_config(), output_tx, gate.clone()).unwrap();
@@ -3019,7 +3107,7 @@ mod tests {
         let (rdp_output_tx, rdp_output_rx) = output_channel(1);
         rdp_output_tx.try_send(RdpOutputEvent::Connected).unwrap();
         let (input_tx, _) = RdpInputSender::channel(1);
-        let (output_tx, output_rx) = mpsc::sync_channel(1);
+        let (output_tx, output_rx) = output::channel(1);
         forward_output(
             "session".to_string(),
             rdp_output_rx,
@@ -3047,7 +3135,7 @@ mod tests {
     async fn stalled_security_negotiation_reports_a_fatal_timeout() {
         let (rdp_output_tx, rdp_output_rx) = output_channel(1);
         let (input_tx, mut input_rx) = RdpInputSender::channel(1);
-        let (output_tx, output_rx) = mpsc::sync_channel(1);
+        let (output_tx, output_rx) = output::channel(1);
 
         forward_output(
             "session".to_string(),
@@ -3078,7 +3166,7 @@ mod tests {
 
     #[test]
     fn ironrdp_panic_is_forwarded_without_multiline_output() {
-        let (output_tx, output_rx) = mpsc::sync_channel(1);
+        let (output_tx, output_rx) = output::channel(1);
         report_ironrdp_panic(
             &output_tx,
             "session",
@@ -3166,7 +3254,7 @@ mod tests {
             source.display.color_depth = depth;
             source.display.graphics_pipeline = requested;
             source.redirection.clipboard = false;
-            let (output_tx, _output_rx) = mpsc::sync_channel(1);
+            let (output_tx, _output_rx) = output::channel(1);
             let (built, _, _) = build_config(
                 "session",
                 &source,
@@ -3184,6 +3272,7 @@ mod tests {
         let mut state = DesktopOutputState::default();
         state
             .prepare(DesktopPayload {
+                pixel_lease: None,
                 framebuffer_width: 1,
                 framebuffer_height: 1,
                 x: 0,
@@ -3193,14 +3282,14 @@ mod tests {
                 pixels: vec![1; 4],
             })
             .unwrap();
-        let (tx, rx) = mpsc::sync_channel(2);
+        let (tx, rx) = output::channel(2);
         let (input, _) = RdpInputSender::channel(1);
         forward_desktop_complete("s", &tx, &input, &mut state, false).unwrap();
         assert!(rx.try_recv().is_err());
     }
 
-    #[test]
-    fn split_desktop_packets_cover_every_row_before_completion() {
+    #[tokio::test]
+    async fn split_desktop_packets_cover_every_row_before_completion() {
         let pixels: Vec<u8> = (0..96).collect();
         let frame = RdpFrameEvent::Bitmap {
             epoch: 1,
@@ -3213,14 +3302,15 @@ mod tests {
             format: PixelFormat::Bgra8,
             pixels: pixels.clone().into(),
         };
-        let (tx, rx) = mpsc::sync_channel(8);
+        let (tx, rx) = output::channel(8);
         // The 37-byte prefix leaves room for exactly two rows per packet.
-        send_desktop_frame("s", frame, &tx, 69).unwrap();
+        send_desktop_frame("s", frame, &tx, 69).await.unwrap();
         drop(tx);
         let mut fb = Framebuffer::new(1, 4, 6, RDP_FRAMEBUFFER_LIMITS).unwrap();
         let mut count = 0;
         for outbound in rx {
-            let Outbound::Packet(packet) = outbound else {
+            let (Outbound::Packet(packet) | Outbound::BudgetedPacket { packet, .. }) = outbound
+            else {
                 panic!("expected bitmap packet")
             };
             assert!(packet.encoded_len().unwrap() <= 69 + nyaterm_remote_desktop::HEADER_LEN);
@@ -3270,7 +3360,7 @@ mod tests {
         }
         drop(sender);
         let (input, _) = RdpInputSender::channel(1);
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = output::channel(32);
         forward_output(
             "s".to_string(),
             receiver,
@@ -3293,7 +3383,7 @@ mod tests {
                     } => submissions.push(("complete", epoch, sequence)),
                     _ => {}
                 },
-                Outbound::Packet(packet) => {
+                Outbound::Packet(packet) | Outbound::BudgetedPacket { packet, .. } => {
                     if let Ok((_, RdpFrameEvent::Bitmap { epoch, .. })) =
                         decode_frame_packet_owned(packet)
                     {
@@ -3358,6 +3448,7 @@ mod tests {
                 epoch: 1,
                 sequence: 1,
             }),
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(writer.flushes, 1);
@@ -3433,6 +3524,7 @@ mod tests {
         let mut state = DesktopOutputState::default();
         state
             .prepare(DesktopPayload {
+                pixel_lease: None,
                 framebuffer_width: 4,
                 framebuffer_height: 3,
                 x: 0,
@@ -3482,6 +3574,7 @@ mod tests {
         let mut state = DesktopOutputState::default();
         let first = state
             .prepare(DesktopPayload {
+                pixel_lease: None,
                 framebuffer_width: 1,
                 framebuffer_height: 1,
                 x: 0,
@@ -3493,6 +3586,7 @@ mod tests {
             .unwrap();
         let resized = state
             .prepare(DesktopPayload {
+                pixel_lease: None,
                 framebuffer_width: 2,
                 framebuffer_height: 1,
                 x: 0,
@@ -3512,6 +3606,7 @@ mod tests {
         let mut state = DesktopOutputState::default();
         let error = state
             .prepare(DesktopPayload {
+                pixel_lease: None,
                 framebuffer_width: 8193,
                 framebuffer_height: 1,
                 x: 0,

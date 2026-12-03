@@ -32,7 +32,7 @@ const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct ClipboardBridge {
     session_id: String,
-    output_tx: mpsc::SyncSender<Outbound>,
+    output_tx: crate::output::OutputSender,
     state: Mutex<ClipboardState>,
     files: Mutex<FileState>,
     fetch: Mutex<RemoteFetchState>,
@@ -99,7 +99,7 @@ impl fmt::Debug for ClipboardBridge {
 impl ClipboardBridge {
     pub(super) fn new(
         session_id: String,
-        output_tx: mpsc::SyncSender<Outbound>,
+        output_tx: crate::output::OutputSender,
         file_enabled: bool,
     ) -> Arc<Self> {
         files::cleanup_stale_cache(&files::cache_root(), files::CACHE_RETENTION);
@@ -905,7 +905,6 @@ mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
     use ironrdp_cliprdr::pdu::{ClipboardFormatId, ClipboardGeneralCapabilityFlags};
@@ -926,7 +925,7 @@ mod tests {
         ] {
             let mut source = crate::tests::helper_config();
             source.clipboard.mode = mode;
-            let (output_tx, _output_rx) = mpsc::sync_channel(1);
+            let (output_tx, _output_rx) = crate::output::channel(1);
             let (_config, bridge, _) = build_config(
                 "fixture",
                 &source,
@@ -946,7 +945,7 @@ mod tests {
 
     #[test]
     fn headless_clipboard_accepts_text_and_rejects_oversize_payloads() {
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = crate::output::channel(1);
         let bridge = ClipboardBridge::new("session".to_string(), output_tx, false);
         bridge.set_local_text("hello".to_string()).unwrap();
         assert_eq!(bridge.local_text(), "hello");
@@ -960,7 +959,7 @@ mod tests {
 
     #[test]
     fn initial_clipboard_advertisement_includes_an_empty_format_list() {
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = crate::output::channel(1);
         let bridge = ClipboardBridge::new("session".to_string(), output_tx, false);
         assert!(matches!(
             bridge.current_advertisement(),
@@ -977,7 +976,7 @@ mod tests {
 
     #[test]
     fn initial_advertisement_uses_text_format_even_with_file_capability() {
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = crate::output::channel(1);
         let bridge = ClipboardBridge::new("session".to_string(), output_tx, true);
         bridge.set_local_text("hello".to_string()).unwrap();
         bridge
@@ -993,7 +992,7 @@ mod tests {
 
     #[test]
     fn file_capability_is_opt_in_and_requires_server_negotiation() {
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = crate::output::channel(1);
         let bridge = ClipboardBridge::new("session".to_string(), output_tx, true);
         let mut backend = TextClipboardBackend {
             bridge: bridge.clone(),
@@ -1018,7 +1017,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
         );
 
-        let (output_tx, _output_rx) = mpsc::sync_channel(1);
+        let (output_tx, _output_rx) = crate::output::channel(1);
         let disabled = ClipboardBridge::new("text-only".to_string(), output_tx, false);
         let backend = TextClipboardBackend { bridge: disabled };
         assert!(
