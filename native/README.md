@@ -139,6 +139,19 @@ its dynamic runtime. Component packaging checks inventory, executable architectu
 macOS deployment version and Linux glibc requirements. Helpers retain decoder panic
 containment and server-facing security policy enforcement.
 
+RDP and VNC also publish a fully static x86_64 musl package. Build from this
+directory so Docker can copy both the preparation script and its pinned dependency
+manifest:
+
+```sh
+docker build --build-arg RUST_VERSION=1.99.1 -t native-musl -f scripts/compat/linux-musl/Dockerfile .
+docker run --rm -e COMPONENT=vnc -v "$(pwd)/..:/src" -w /src/native native-musl bash scripts/compat/linux-musl/build.sh
+```
+
+ARM musl is not currently built by the release workflow. Android and SPICE retain
+their glibc packages because their bundled resources require glibc. The signing
+and public verification matrix must match the packages the workflow produces.
+
 ## Release and first deployment
 
 Native components use the manual **Official native components** workflow. Merging
@@ -168,11 +181,14 @@ challenge before platform builds; it does not publish objects.
    update `Cargo.lock`. Merge the reviewed change into main.
 3. Dispatch **Official native components** with `publish=false`, the component
    and a tested application SemVer range (initial default `>=2.0.8, <3`). All six
-   normal targets and x64 glibc 2.31 must pass. Unsigned build artifacts cannot be
+   normal targets and x64 glibc 2.31 must pass, plus x64 musl for RDP/VNC.
+   Unsigned build artifacts cannot be
    imported by production NyaTerm.
 4. Dispatch the same commit from main with `publish=true`. Approve protected
    environment jobs after reviewing the source and results. The workflow checks
-   configuration, builds, signs and preserves seven packages, then publishes.
+   configuration, builds, signs and preserves the complete component matrix,
+   then publishes (eight packages for RDP/VNC, seven for Android/SPICE, two for
+   Browser and one for X11).
 5. Download the publication summary artifact and run:
 
    ```sh
