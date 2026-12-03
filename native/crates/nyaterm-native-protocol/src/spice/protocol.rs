@@ -128,12 +128,22 @@ impl SpiceInput {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpiceCapabilities {
+    /// Helper capability, independent of the guest agent. IPC 1 peers that
+    /// predate selective presentation omit/ignore this field.
+    #[serde(default)]
+    pub selective_presentation: bool,
     pub agent_connected: bool,
     pub clipboard: bool,
     pub monitor_config: bool,
     pub file_transfer: bool,
     pub audio_playback: bool,
     pub mouse_mode: SpiceMouseMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpicePresentationTarget {
+    pub monitor: SpiceMonitor,
+    pub epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +213,18 @@ pub enum SpiceControl {
     SetVisible {
         visible: bool,
     },
+    /// Sent only after selective_presentation was advertised. A new generation
+    /// replaces an unfinished snapshot; None stops surface output.
+    SetPresentationTarget {
+        generation: u64,
+        display: Option<SpiceDisplayId>,
+    },
+    /// Ordered after every pixel needed to cover the target. None means no
+    /// usable surface exists; a later topology change permits another request.
+    PresentationTargetReady {
+        generation: u64,
+        target: Option<SpicePresentationTarget>,
+    },
     SetMuted {
         muted: bool,
     },
@@ -260,6 +282,24 @@ impl fmt::Debug for SpiceControl {
 impl SpiceControl {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
+            Self::SetPresentationTarget {
+                generation,
+                display,
+            } if *generation == 0 || display.is_some_and(|id| id.agent_id().is_none()) => {
+                Err("invalid SPICE presentation target")
+            }
+            Self::PresentationTargetReady { generation, target } => {
+                if *generation == 0 {
+                    return Err("invalid SPICE target generation");
+                }
+                if let Some(target) = target {
+                    target.monitor.validate()?;
+                    if target.epoch == 0 || target.monitor.surface != 0 {
+                        return Err("invalid SPICE target surface");
+                    }
+                }
+                Ok(())
+            }
             Self::Connect { config } => config.validate(),
             Self::Input { events } => {
                 if events.len() > MAX_SPICE_INPUT_BATCH || events.iter().any(|e| !e.validate()) {
@@ -324,5 +364,94 @@ impl SpiceControl {
             } if completed > total => Err("invalid SPICE transfer progress"),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use crate::spice::display::{SpiceDisplayId, SpiceMonitor};
+    use crate::spice::protocol::{
+        SPICE_PROTOCOL_VERSION, SpiceCapabilities, SpiceControl, SpicePresentationTarget,
+    };
+
+    #[test]
+    fn selective_presentation_is_an_optional_ipc_one_capability() {
+        let old = r#"{"agent_connected":false,"clipboard":false,"monitor_config":false,"file_transfer":false,"audio_playback":false,"mouse_mode":"Relative"}"#;
+        let capabilities: SpiceCapabilities = serde_json::from_str(old).unwrap();
+        assert!(!capabilities.selective_presentation);
+        assert_eq!(SPICE_PROTOCOL_VERSION, 1);
+        // An IPC 1 application ignores the extra helper capability field.
+        #[derive(serde::Deserialize)]
+        struct LegacyCapabilities {
+            agent_connected: bool,
+            audio_playback: bool,
+        }
+        let bytes = serde_json::to_vec(&SpiceCapabilities {
+            selective_presentation: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let legacy: LegacyCapabilities = serde_json::from_slice(&bytes).unwrap();
+        assert!(!legacy.agent_connected && !legacy.audio_playback);
+    }
+
+    #[test]
+    fn target_barrier_round_trips_and_rejects_zero_generations_and_epochs() {
+        let display = SpiceDisplayId {
+            channel: 0,
+            monitor: 1,
+        };
+        let target = SpicePresentationTarget {
+            epoch: 2,
+            monitor: SpiceMonitor {
+                id: display,
+                surface: 0,
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        for control in [
+            SpiceControl::SetPresentationTarget {
+                generation: 7,
+                display: Some(display),
+            },
+            SpiceControl::SetPresentationTarget {
+                generation: 8,
+                display: None,
+            },
+            SpiceControl::PresentationTargetReady {
+                generation: 7,
+                target: Some(target.clone()),
+            },
+            SpiceControl::PresentationTargetReady {
+                generation: 8,
+                target: None,
+            },
+        ] {
+            control.validate().unwrap();
+            let bytes = serde_json::to_vec(&control).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<SpiceControl>(&bytes).unwrap(),
+                control
+            );
+        }
+        assert!(
+            SpiceControl::SetPresentationTarget {
+                generation: 0,
+                display: Some(display)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SpiceControl::PresentationTargetReady {
+                generation: 1,
+                target: Some(SpicePresentationTarget { epoch: 0, ..target })
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

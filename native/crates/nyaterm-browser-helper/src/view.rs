@@ -32,6 +32,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ME
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
 use crate::emitter::Emitter;
+use crate::suspension::platform::Suspension;
 
 /// Page zoom bounds. Beyond these a management UI is either unreadable or a
 /// single button fills the window; both are user mistakes worth refusing.
@@ -87,7 +88,7 @@ pub struct View {
     scale_milli: u32,
     bounds: PhysicalRect,
     visible: bool,
-    suspended: bool,
+    suspension: Suspension,
     /// Read by the authentication handler on every challenge, so it can change
     /// while the page is open.
     credentials: Arc<Mutex<Credentials>>,
@@ -126,6 +127,7 @@ impl View {
         let webview = unsafe { controller.CoreWebView2() }
             .map_err(|error| format!("WebView2 did not expose a browser: {error}"))?;
 
+        let suspension = Suspension::new(&webview, emit.clone());
         let mut view = Self {
             controller,
             webview,
@@ -133,7 +135,7 @@ impl View {
             scale_milli,
             bounds,
             visible: true,
-            suspended: false,
+            suspension,
             credentials: Arc::new(Mutex::new(Credentials::default())),
             auth_attempts: Arc::new(Mutex::new(0)),
             origin: Origin::parse(origin_url).ok_or("unsupported browser origin")?,
@@ -325,22 +327,15 @@ impl View {
 
     /// Releases or rebuilds rendering resources without tearing the page down.
     pub fn set_suspended(&mut self, suspended: bool) {
-        if self.suspended == suspended {
-            return;
-        }
-        self.suspended = suspended;
-        // Older runtimes lack the suspend API; falling back to plain visibility
-        // still stops the compositor, which is the part that costs CPU.
-        let Ok(webview3) = self.webview.cast::<ICoreWebView2_3>() else {
-            return;
-        };
-        unsafe {
-            if suspended {
-                let _ = webview3.TrySuspend(None::<&ICoreWebView2TrySuspendCompletedHandler>);
-            } else {
-                let _ = webview3.Resume();
-            }
-        }
+        self.suspension.desire(suspended && !self.visible);
+    }
+
+    pub fn drive_suspension(&mut self) {
+        self.suspension.drive();
+    }
+
+    pub fn suspension_deadline(&self) -> Option<std::time::Instant> {
+        self.suspension.deadline()
     }
 
     pub fn navigate(&self, url: &str) -> Result<(), String> {
@@ -445,10 +440,10 @@ impl View {
     /// runs, which is the whole reason a tab that "closed" can still show up in
     /// the task manager.
     pub fn close(&mut self) {
+        self.suspension.close();
         unsafe {
             let _ = self.controller.Close();
         }
-        self.suspended = true;
     }
 
     /// Settings every view gets, whatever the debug flags say.
@@ -739,7 +734,9 @@ impl View {
 
         let mut token = 0;
         let finished_emit = emit.clone();
+        let suspension_activity = self.suspension.activity_handle();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+            suspension_activity.signal();
             let url = sender.as_ref().and_then(page_source).unwrap_or_default();
             let mut navigation = 0;
             let (success, error) = match args {
