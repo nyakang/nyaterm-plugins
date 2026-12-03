@@ -10,6 +10,7 @@ use nyaterm_remote_desktop::{
 use thiserror::Error;
 
 mod convert;
+pub mod selection;
 
 const MAX_DAMAGE_RECTS: usize = 32;
 pub const FRAME_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -251,6 +252,35 @@ impl DamageTracker {
         Ok(())
     }
 
+    /// Validate decoder damage before filtering. An inactive surface retains one
+    /// dirty marker; a selected surface coalesces only its visible crop so damage
+    /// on another monitor cannot overflow the bound into an unnecessary refresh.
+    pub fn mark_selected(
+        &mut self,
+        rect: DirtyRect,
+        crop: Option<DirtyRect>,
+    ) -> Result<(), SurfaceError> {
+        validate_rect(rect, self.width, self.height)?;
+        let Some(crop) = crop else {
+            self.mark_full();
+            return Ok(());
+        };
+        validate_rect(crop, self.width, self.height)?;
+        let x = rect.x.max(crop.x);
+        let y = rect.y.max(crop.y);
+        let right = (rect.x + rect.width).min(crop.x + crop.width);
+        let bottom = (rect.y + rect.height).min(crop.y + crop.height);
+        if right > x && bottom > y {
+            self.mark(DirtyRect {
+                x,
+                y,
+                width: right - x,
+                height: bottom - y,
+            })?;
+        }
+        Ok(())
+    }
+
     /// On a failed enqueue, mark the returned rectangle again before pumping
     /// GLib. Its next snapshot will include all intervening decoder changes.
     pub fn take_chunk(&mut self, max_bytes: usize) -> Result<Option<DirtyRect>, SurfaceError> {
@@ -272,6 +302,30 @@ impl DamageTracker {
             self.rects.pop();
         }
         Ok(Some(chunk))
+    }
+
+    pub fn clear(&mut self) {
+        self.rects.clear();
+    }
+
+    /// Once selective presentation is enabled, other crops are refreshed from
+    /// the decoder on selection. They need no retained copied pixels or deltas.
+    pub fn take_region(&mut self, crop: DirtyRect) -> Option<DirtyRect> {
+        while let Some(rect) = self.rects.pop() {
+            let x = rect.x.max(crop.x);
+            let y = rect.y.max(crop.y);
+            let right = (rect.x + rect.width).min(crop.x + crop.width);
+            let bottom = (rect.y + rect.height).min(crop.y + crop.height);
+            if right > x && bottom > y {
+                return Some(DirtyRect {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                });
+            }
+        }
+        None
     }
 
     pub fn is_empty(&self) -> bool {

@@ -188,6 +188,7 @@ pub(super) fn publish_capabilities(cb: &Callbacks, channel: Object) {
         SpiceMouseMode::Relative
     };
     let capabilities = SpiceCapabilities {
+        selective_presentation: true,
         agent_connected,
         mouse_mode,
         clipboard: has(CAP_CLIPBOARD_BY_DEMAND),
