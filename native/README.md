@@ -51,6 +51,32 @@ remove or rotate it manually before collecting another diagnostic run. A
 `dvc_capabilities_response_generated` milestone means the reply was encoded,
 not that the server received it.
 
+## RDP authentication (1.2.4)
+
+CredSSP negotiation follows `use_nla`, including when the supplied password is
+missing or empty. Password presence never silently selects TLS instead. The
+application collects missing credentials before starting a Builtin NLA session
+and explicitly sends `use_nla = false` for its No authentication mode. Windows
+Native RDP retains the installed system component's authentication flow.
+
+A server's `HYBRID_REQUIRED_BY_SERVER` rejection is a negotiation failure, while
+`STATUS_LOGON_FAILURE` remains an authentication failure even inside NLA or X224
+context. Confirmed transport failures still use the existing error-chain policy.
+Certificate validation, IPC 13 and stored formats are unchanged. Diagnostics
+retain only allowlisted numeric session options, never raw stderr or credentials.
+
+Ship with the application recovery changes in nyakang/nyaterm#1440. Users update
+the RDP component manually in Plugins; updating the application alone does not
+replace an already installed compatible helper. Validate Windows authentication
+and Builtin/Native recovery before publishing through the protected signing
+pipeline. Unit and lifecycle checks run with:
+
+```sh
+cargo test --locked -p nyaterm-rdp-helper
+cargo check --locked -p nyaterm-rdp-helper
+cargo clippy --locked -p nyaterm-rdp-helper --all-targets
+```
+
 ## RDP clipboard ownership (1.2.3)
 
 IPC 13 adds opt-in `managed_clipboard` fields to ClientHello and server
