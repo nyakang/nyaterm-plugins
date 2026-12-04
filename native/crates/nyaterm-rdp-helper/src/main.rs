@@ -825,6 +825,26 @@ type BuiltRdpConfig = (
     Option<Box<dyn RdpdrBackendFactory + Send>>,
 );
 
+/// Whether the Client Info PDU asks the server to log the user in.
+///
+/// xrdp only copies the password out of the Info Packet when `INFO_AUTOLOGON`
+/// is set; with the flag clear it discards whatever credentials the client sent
+/// and falls back to its own logon window. From the outside that looks exactly
+/// like "connected but never logged in" — the saved password was transmitted,
+/// read as part of the packet, and then ignored. Windows servers use the flag
+/// the same way (mstsc sets it whenever it has credentials to send), so this is
+/// protocol behaviour, not an xrdp quirk.
+///
+/// An empty password must not set it: the server would then log on with nothing
+/// instead of offering the logon screen the user can type into, which is how a
+/// passwordless account and a "no authentication" connection both stay usable.
+fn autologon_requested(config: &RdpSessionConfig) -> bool {
+    config
+        .password
+        .as_ref()
+        .is_some_and(|password| !password.expose_secret().is_empty())
+}
+
 fn build_config(
     session_id: &str,
     config: &RdpSessionConfig,
@@ -976,6 +996,7 @@ fn build_config(
     // Callers that explicitly want the server-side login screen must turn NLA
     // off themselves.
     let use_credssp = config.use_nla;
+    let autologon = autologon_requested(config);
     let gfx_effective =
         graphics_pipeline_effective(config.display.graphics_pipeline, config.display.color_depth);
     // One line per connection, always: it is the only record that this process
@@ -983,7 +1004,7 @@ fn build_config(
     // Options are what separate "the graphics pipeline was never asked for" from
     // "the server refused it" when a log is all you have.
     eprintln!(
-        "RDP session options width={} height={} scale={} depth={} gfx_requested={} gfx_effective={} perf=0x{:X} nla={} console={} clipboard={} drives={} printers={} ports={} smartcard={} microphone={} audio={:?}",
+        "RDP session options width={} height={} scale={} depth={} gfx_requested={} gfx_effective={} perf=0x{:X} nla={} autologon={} console={} clipboard={} drives={} printers={} ports={} smartcard={} microphone={} audio={:?}",
         config.display.width,
         config.display.height,
         config.display.desktop_scale_factor,
@@ -992,6 +1013,7 @@ fn build_config(
         u8::from(gfx_effective),
         performance_flags_bits(&config.display),
         u8::from(use_credssp),
+        u8::from(autologon),
         u8::from(config.administrative_session),
         u8::from(config.redirection.clipboard),
         u8::from(rdpdr.as_ref().is_some_and(|selection| selection.drives)),
@@ -1027,6 +1049,9 @@ fn build_config(
         // `none` authentication must not submit a password or enter CredSSP.
         .with_credssp(use_credssp)
         .with_tls(!use_credssp)
+        // Without INFO_AUTOLOGON the Info Packet credentials are advisory: the
+        // server shows its own logon screen and the saved password goes unused.
+        .with_autologon(autologon)
         // Request administrative logon; the server controls session assignment.
         .with_administrative_session(config.administrative_session)
         .with_codecs(Vec::new())
@@ -2836,6 +2861,14 @@ mod tests {
             .unwrap();
             assert_eq!(config.connector().enable_credssp, use_nla);
             assert_eq!(config.connector().enable_tls, !use_nla);
+            // A password is only usable by the server when the Info Packet says
+            // so; an empty or absent one leaves the logon screen in charge.
+            assert_eq!(
+                config.connector().autologon,
+                matches!(password, Some(password) if !password.is_empty()),
+                "autologon must follow the presence of a usable password \
+                 (use_nla={use_nla}, password={password:?})"
+            );
             assert_eq!(
                 config.certificate_validation(),
                 ironrdp_tls::CertificateValidation::Strict
