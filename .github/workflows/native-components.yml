@@ -173,7 +173,7 @@ jobs:
         with: { persist-credentials: false }
       - name: Build fully-static musl component
         run: |
-          docker build --build-arg RUST_VERSION=1.99.1 -t native-musl scripts/compat/linux-musl
+          docker build --build-arg RUST_VERSION=1.99.1 -t native-musl -f scripts/compat/linux-musl/Dockerfile .
           docker run --rm -e COMPONENT -e HOST_VERSION -v "$GITHUB_WORKSPACE:/src" -w /src/native native-musl bash scripts/compat/linux-musl/build.sh
       - uses: actions/upload-artifact@v4
         with:

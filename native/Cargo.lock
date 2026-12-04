@@ -2499,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-android-helper"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ffmpeg-next",
  "nyaterm-native-protocol",
@@ -2560,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-spice-helper"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "cpal 0.18.2",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-vnc-helper"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nyaterm-native-protocol",
  "sha2 0.11.1",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-x11-helper"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "getrandom 0.3.4",
  "nyaterm-native-protocol",
