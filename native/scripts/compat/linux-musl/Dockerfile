@@ -51,5 +51,6 @@ RUN bash /opt/native/scripts/compat/linux-musl/prepare-musl-deps.sh all \
     && rm -rf /opt/native
 
 # Bound to one directory of trusted code.
+RUN git config --system --add safe.directory /src
 WORKDIR /src
 CMD ["bash", "scripts/compat/linux-musl/build.sh"]

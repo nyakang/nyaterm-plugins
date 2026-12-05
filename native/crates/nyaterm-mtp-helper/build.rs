@@ -19,6 +19,7 @@ fn main() {
             );
         }
         let mtp = pkg_config::Config::new()
+            .cargo_metadata(false)
             .atleast_version("1.1.19")
             .probe("libmtp")
             .expect("install libmtp and libusb development packages");
@@ -30,5 +31,11 @@ fn main() {
             .file("src/libmtp_bridge.c")
             .warnings(true)
             .compile("nyaterm_mtp_bridge");
+        // Emit libmtp after its callers in the bridge archive so --as-needed
+        // linkers keep the shared library when resolving the bridge symbols.
+        pkg_config::Config::new()
+            .atleast_version("1.1.19")
+            .probe("libmtp")
+            .expect("install libmtp and libusb development packages");
     }
 }
