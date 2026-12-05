@@ -1,0 +1,52 @@
+name: Browser component validation
+on:
+  push:
+    branches: [feat/browser-component]
+    paths: ['native/**', '.github/workflows/browser-check.yml']
+  pull_request:
+    paths: ['native/crates/nyaterm-browser-helper/**', 'native/crates/nyaterm-native-protocol/src/browser/**', '.github/workflows/browser-check.yml']
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      host_version:
+        type: string
+        default: ">=2.0.9, <3"
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, arch: x64, execute: true }
+          - { target: aarch64-pc-windows-msvc, arch: amd64_arm64, execute: false }
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      HOST_VERSION: ${{ inputs.host_version || '>=2.0.9, <3' }}
+    defaults:
+      run:
+        working-directory: native
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - uses: ilammy/msvc-dev-cmd@v1
+        with: { arch: '${{ matrix.arch }}' }
+      - run: cargo clippy --locked --target "${{ matrix.target }}" -p nyaterm-browser-helper --all-targets
+      - if: matrix.execute
+        run: cargo test --locked --target "${{ matrix.target }}" -p nyaterm-native-protocol -p nyaterm-browser-helper
+      - run: cargo build --locked --release --target "${{ matrix.target }}" -p nyaterm-browser-helper
+      - run: python scripts/release/components.py package --component browser --target "${{ matrix.target }}" --runtime windows-msvc --host-version "$env:HOST_VERSION" --archive target/browser-component.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-browser-${{ matrix.target }}
+          path: native/target/browser-component.zip

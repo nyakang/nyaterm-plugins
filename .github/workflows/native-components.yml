@@ -4,7 +4,7 @@ on:
     inputs:
       component:
         type: choice
-        options: [android, rdp, vnc, spice, x11, mtp]
+        options: [android, rdp, vnc, spice, x11, browser, mtp]
         required: true
       publish:
         type: boolean
@@ -47,7 +47,7 @@ jobs:
 
   build:
     needs: preflight
-    if: ${{ !cancelled() && inputs.component != 'x11' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.component != 'x11' && inputs.component != 'browser' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -139,7 +139,7 @@ jobs:
 
   focal:
     needs: preflight
-    if: ${{ !cancelled() && inputs.component != 'x11' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.component != 'x11' && inputs.component != 'browser' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
@@ -158,6 +158,29 @@ jobs:
           path: native/dist/*.zip
           if-no-files-found: error
 
+  musl:
+    needs: preflight
+    # vnc/rdp support a fully-static musl build; SPICE bundles dlopened glibc
+    # libraries and android bundles a glibc adb, so neither is produced here.
+    if: ${{ !cancelled() && (inputs.component == 'vnc' || inputs.component == 'rdp') && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMPONENT: ${{ inputs.component }}
+      HOST_VERSION: ${{ inputs.host_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Build fully-static musl component
+        run: |
+          docker build --build-arg RUST_VERSION=1.99.1 -t native-musl -f scripts/compat/linux-musl/Dockerfile .
+          docker run --rm -e COMPONENT -e HOST_VERSION -v "$GITHUB_WORKSPACE:/src" -w /src/native native-musl bash scripts/compat/linux-musl/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ inputs.component }}-x86_64-unknown-linux-musl
+          path: native/dist/*.zip
+          if-no-files-found: error
+
   x11:
     needs: preflight
     if: ${{ !cancelled() && inputs.component == 'x11' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
@@ -165,9 +188,16 @@ jobs:
     with:
       host_version: ${{ inputs.host_version }}
 
+  browser:
+    needs: preflight
+    if: ${{ !cancelled() && inputs.component == 'browser' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    uses: ./.github/workflows/browser-check.yml
+    with:
+      host_version: ${{ inputs.host_version }}
+
   sign:
-    if: ${{ !cancelled() && inputs.publish && github.ref == 'refs/heads/main' && ((inputs.component == 'x11' && needs.x11.result == 'success') || (inputs.component != 'x11' && needs.build.result == 'success' && needs.focal.result == 'success')) }}
-    needs: [build, focal, x11]
+    if: ${{ !cancelled() && inputs.publish && github.ref == 'refs/heads/main' && ((inputs.component == 'browser' && needs.browser.result == 'success') || (inputs.component == 'x11' && needs.x11.result == 'success') || ((inputs.component == 'vnc' || inputs.component == 'rdp') && needs.build.result == 'success' && needs.focal.result == 'success' && needs.musl.result == 'success') || ((inputs.component == 'spice' || inputs.component == 'android') && needs.build.result == 'success' && needs.focal.result == 'success')) }}
+    needs: [build, focal, musl, x11, browser]
     runs-on: ubuntu-24.04
     environment: native-signing
     steps:

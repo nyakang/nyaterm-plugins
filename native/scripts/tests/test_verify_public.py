@@ -27,7 +27,7 @@ class PublicVerificationTests(unittest.TestCase):
     def test_package_size_mismatch_rejected_before_manifest_use(self):
         releases = [dict(component="vnc", version="1.0.0", target=t, runtime=r,
                          url="https://downloads.nyaterm.app/native/v1/test.zip", size=100, sha256="a" * 64)
-                    for t, r in verify_public.PLATFORMS]
+                    for t, r in verify_public.component_platforms("vnc")]
         def download(url, path, limit):
             if url == verify_public.INDEX:
                 path.write_text(json.dumps(dict(index=json.dumps(dict(schema_version=1, releases=releases)), signature="signed")))

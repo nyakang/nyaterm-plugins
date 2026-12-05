@@ -15,6 +15,13 @@ import prepare_android
 
 
 class ComponentsTests(unittest.TestCase):
+    def test_browser_platforms_and_ipc_are_independent(self):
+        self.assertEqual(components.component_platforms("browser"), {
+            ("x86_64-pc-windows-msvc", "windows-msvc"),
+            ("aarch64-pc-windows-msvc", "windows-msvc"),
+        })
+        self.assertEqual(components.ipc_version("browser"), 2)
+
     def test_universal_adb_cannot_hide_a_higher_macos_requirement(self):
         import struct
         with tempfile.TemporaryDirectory() as temporary:
@@ -91,6 +98,68 @@ class ComponentsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             merge(index, [{**first, "sha256": "b" * 64}])
         self.assertEqual(len(merge(index, [{**first, "runtime": "glibc-2.31"}])["releases"]), 2)
+
+    def test_publication_requires_only_platforms_built_by_the_release_workflow(self):
+        common = {
+            ("x86_64-pc-windows-msvc", "windows-msvc"),
+            ("aarch64-pc-windows-msvc", "windows-msvc"),
+            ("x86_64-apple-darwin", "macos"),
+            ("aarch64-apple-darwin", "macos"),
+            ("x86_64-unknown-linux-gnu", "glibc-2.35"),
+            ("aarch64-unknown-linux-gnu", "glibc-2.35"),
+            ("x86_64-unknown-linux-gnu", "glibc-2.31"),
+        }
+        for component in ("android", "spice", "rdp", "vnc"):
+            with self.subTest(component=component):
+                expected = common | ({("x86_64-unknown-linux-musl", "musl")}
+                                     if component in {"rdp", "vnc"} else set())
+                self.assertEqual(components.component_platforms(component), expected)
+
+    def test_android_manifest_rejects_musl_with_bundled_glibc_resources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "nyaterm-android-helper").write_bytes(b"fixture")
+            with self.assertRaises(ValueError):
+                write_package(root, root / "component.zip", "android", "1.0.1",
+                              ">=2.0.8, <3", "x86_64-unknown-linux-musl", "musl", "a" * 40)
+
+    def test_musl_runtime_requires_fully_static_helper(self):
+        # A PIE with a PT_INTERP must be rejected as musl, and accepted as its
+        # own declared glibc runtime. Uses the real `readelf` on a minimal but
+        # structurally valid ELF64 x86-64 executable.
+        import shutil
+        import struct
+        if shutil.which("readelf") is None:
+            self.skipTest("readelf not available")
+        interp = b"/lib64/ld-linux-x86-64.so.2\x00"
+        phdr_off = 64
+        interp_off = phdr_off + 56
+        elf = bytearray(interp_off + len(interp))
+        elf[0:4] = b"\x7fELF"
+        elf[4] = 2          # ELFCLASS64
+        elf[5] = 1          # little-endian
+        elf[6] = 1          # EV_CURRENT
+        elf[16:18] = (3).to_bytes(2, "little")   # e_type = ET_DYN (PIE)
+        elf[18:20] = (62).to_bytes(2, "little")  # e_machine = x86-64
+        struct.pack_into("<Q", elf, 32, phdr_off)      # e_phoff
+        struct.pack_into("<H", elf, 52, 64)            # e_ehsize
+        struct.pack_into("<H", elf, 54, 56)            # e_phentsize
+        struct.pack_into("<H", elf, 56, 1)             # e_phnum
+        # PT_INTERP (type 3): p_type, p_flags, p_offset, p_vaddr, p_paddr,
+        # p_filesz, p_memsz, p_align
+        struct.pack_into(
+            "<IIQQQQQQ", elf, phdr_off,
+            3, 4, interp_off, interp_off, interp_off, len(interp), len(interp), 0,
+        )
+        elf[interp_off:interp_off + len(interp)] = interp
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            helper = root / "nyaterm-vnc-helper"
+            helper.write_bytes(bytes(elf))
+            with self.assertRaisesRegex(ValueError, "fully static"):
+                verify_binaries(root, "x86_64-unknown-linux-musl", "musl")
+            # Same file carries no GLIBC_ version refs, so the glibc path okays it.
+            verify_binaries(root, "x86_64-unknown-linux-gnu", "glibc-2.35")
 
     def test_archive_rejects_duplicate_names_and_extra_payload(self):
         with tempfile.TemporaryDirectory() as temporary:

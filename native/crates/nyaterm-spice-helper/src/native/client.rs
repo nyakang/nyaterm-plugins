@@ -14,6 +14,7 @@ use nyaterm_remote_desktop::{
     RemotePoint, RemotePointerButton, RemoteWheelAxis,
 };
 
+use crate::frame::selection::{FrameTicket, Selection, crop, resolve_target};
 use crate::frame::{DamageTracker, FRAME_CHUNK_BYTES, SurfaceFormat, SurfaceLayout};
 use crate::native::abi::{Api, Array, Callback, DisplayMonitor, Object};
 use crate::native::{NativeError, NativeRuntime, NativeSession};
@@ -27,6 +28,7 @@ pub enum NativeEvent {
     Frame {
         channel: u32,
         event: RemoteFrameEvent,
+        ticket: Option<FrameTicket>,
     },
     Cursor {
         channel: u32,
@@ -48,6 +50,7 @@ struct State {
     handlers: Vec<(Object, c_ulong)>,
     surfaces: BTreeMap<u32, Surface>,
     monitors: BTreeMap<u32, Vec<SpiceMonitor>>,
+    selection: Selection,
     events: VecDeque<NativeEvent>,
     main: Object,
     inputs: Object,
@@ -74,8 +77,30 @@ impl Callbacks {
         unsafe { &*self.api }
     }
 
-    fn emit(&self, event: NativeEvent) {
+    fn emit(&self, mut event: NativeEvent) {
         let mut state = self.state.borrow_mut();
+        match &mut event {
+            NativeEvent::Control(SpiceControl::Capabilities { capabilities }) => {
+                capabilities.selective_presentation = true;
+            }
+            NativeEvent::Control(SpiceControl::State {
+                state: SpiceSessionState::Migrating,
+            }) => state.selection.set_paused(true),
+            NativeEvent::Control(SpiceControl::State {
+                state: SpiceSessionState::Connected,
+            }) => state.selection.set_paused(false),
+            NativeEvent::Control(
+                SpiceControl::SurfaceReset { .. } | SpiceControl::SurfaceRemoved { .. },
+            ) => {
+                state.selection.invalidate();
+            }
+            NativeEvent::Control(SpiceControl::Monitors { monitors })
+                if !state.selection.monitors_changed(monitors) =>
+            {
+                return;
+            }
+            _ => {}
+        }
         if let NativeEvent::Cursor {
             channel,
             event: cursor,
@@ -202,6 +227,7 @@ impl<'runtime> NativeClient<'runtime> {
                 handlers: Vec::new(),
                 surfaces: BTreeMap::new(),
                 monitors: BTreeMap::new(),
+                selection: Selection::default(),
                 events: VecDeque::new(),
                 main: ptr::null_mut(),
                 inputs: ptr::null_mut(),
@@ -216,6 +242,12 @@ impl<'runtime> NativeClient<'runtime> {
             failed: Cell::new(false),
             audio: crate::audio::AudioOutput::new(),
         });
+        callbacks.emit(NativeEvent::Control(SpiceControl::Capabilities {
+            capabilities: nyaterm_remote_desktop::spice::protocol::SpiceCapabilities {
+                selective_presentation: true,
+                ..Default::default()
+            },
+        }));
         attach!(callbacks, session.object, c"channel-new", channel_new);
         attach!(
             callbacks,
@@ -271,8 +303,50 @@ impl<'runtime> NativeClient<'runtime> {
             return None;
         }
         let mut state = self.callbacks.state.borrow_mut();
-        if !state.visible || !allow_frames {
+        if !state.visible || !allow_frames || state.selection.paused() {
             return None;
+        }
+        if !state.selection.is_legacy() {
+            let target = state.selection.target()?.clone();
+            let channel = target.monitor.id.channel;
+            if state.selection.needs_damage() {
+                let region = state
+                    .surfaces
+                    .get_mut(&channel)?
+                    .damage
+                    .take_region(crop(&target));
+                if let Some(region) = region
+                    && state.selection.damage(region).is_err()
+                {
+                    self.callbacks.failed.set(true);
+                    return None;
+                }
+            }
+            let prepared = state.selection.prepare(FRAME_CHUNK_BYTES);
+            let (ticket, rect) = match prepared {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return None,
+                Err(_) => {
+                    self.callbacks.failed.set(true);
+                    return None;
+                }
+            };
+            let surface = state.surfaces.get(&channel)?;
+            if surface.epoch != target.epoch {
+                state.selection.invalidate();
+                return None;
+            }
+            return match surface_bitmap(surface, rect) {
+                Ok(event) => Some(NativeEvent::Frame {
+                    channel,
+                    event,
+                    ticket: Some(ticket),
+                }),
+                Err(_) => {
+                    self.callbacks.failed.set(true);
+                    None
+                }
+            };
         }
         let next_surface = state.next_surface;
         let channels: Vec<_> = state
@@ -294,28 +368,14 @@ impl<'runtime> NativeClient<'runtime> {
                     return None;
                 }
             };
-            let length = match surface.layout.source_bytes() {
-                Ok(length) => length,
-                Err(_) => {
-                    self.callbacks.failed.set(true);
-                    return None;
+            match surface_bitmap(surface, rect) {
+                Ok(event) => {
+                    return Some(NativeEvent::Frame {
+                        channel,
+                        event,
+                        ticket: None,
+                    });
                 }
-            };
-            // SAFETY: primary-create validated dimensions, pointer and stride.
-            // libspice owns this surface until primary-destroy. No GLib call
-            // or yield occurs between reading the pointer and copying pixels.
-            let source = unsafe {
-                let start = if surface.layout.stride < 0 {
-                    surface.data.offset(
-                        (surface.layout.height as isize - 1) * surface.layout.stride as isize,
-                    )
-                } else {
-                    surface.data
-                };
-                std::slice::from_raw_parts(start, length)
-            };
-            match surface.layout.bitmap(source, rect, surface.epoch) {
-                Ok(event) => return Some(NativeEvent::Frame { channel, event }),
                 Err(_) => {
                     self.callbacks.failed.set(true);
                     return None;
@@ -325,8 +385,62 @@ impl<'runtime> NativeClient<'runtime> {
         None
     }
 
+    pub fn set_presentation_target(&self, generation: u64, display: Option<SpiceDisplayId>) {
+        let selected = {
+            let mut state = self.callbacks.state.borrow_mut();
+            if state.selection.paused() || !state.selection.accepts(generation) {
+                return;
+            }
+            let target = if state.visible {
+                display.and_then(|display| {
+                    resolve_target(display, state.monitors.values().flatten(), |channel| {
+                        state.surfaces.get(&channel).map(|surface| {
+                            (surface.epoch, surface.layout.width, surface.layout.height)
+                        })
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(target) = &target
+                && let Some(surface) = state.surfaces.get_mut(&target.monitor.id.channel)
+            {
+                // A fresh scanout covers the selected crop. Further decoder
+                // invalidations accumulate separately until scanout completes.
+                surface.damage.clear();
+            }
+            state.selection.select(generation, target.clone());
+            target.is_some()
+        };
+        if !selected {
+            self.callbacks.emit(NativeEvent::Control(
+                SpiceControl::PresentationTargetReady {
+                    generation,
+                    target: None,
+                },
+            ));
+        }
+    }
+
+    /// A ticket is committed only after the same FIFO accepted its pixel packet.
+    pub fn frame_queued(&self, ticket: Option<FrameTicket>) {
+        let ready =
+            ticket.and_then(|ticket| self.callbacks.state.borrow_mut().selection.queued(ticket));
+        if let Some((generation, target)) = ready {
+            self.callbacks.emit(NativeEvent::Control(
+                SpiceControl::PresentationTargetReady {
+                    generation,
+                    target: Some(target),
+                },
+            ));
+        }
+    }
+
     pub fn set_visible(&self, visible: bool) {
         let mut state = self.callbacks.state.borrow_mut();
+        if !visible {
+            state.selection.invalidate();
+        }
         if visible && !state.visible {
             for surface in state.surfaces.values_mut() {
                 surface.damage.mark_full();
@@ -498,6 +612,26 @@ impl Drop for NativeClient<'_> {
             }
         }
     }
+}
+
+fn surface_bitmap(
+    surface: &Surface,
+    rect: DirtyRect,
+) -> Result<RemoteFrameEvent, crate::frame::SurfaceError> {
+    let length = surface.layout.source_bytes()?;
+    // SAFETY: primary-create validates pointer and layout; only the GLib owner
+    // calls here, with no GLib call or yield until the crop has been copied.
+    let source = unsafe {
+        let start = if surface.layout.stride < 0 {
+            surface
+                .data
+                .offset((surface.layout.height as isize - 1) * surface.layout.stride as isize)
+        } else {
+            surface.data
+        };
+        std::slice::from_raw_parts(start, length)
+    };
+    surface.layout.bitmap(source, rect, surface.epoch)
 }
 
 fn button_number(button: RemotePointerButton) -> i32 {
@@ -755,16 +889,26 @@ unsafe extern "C" fn invalidate(
         };
         let invalid = {
             let mut state = cb.state.borrow_mut();
+            let selective = !state.selection.is_legacy();
+            let target = state.selection.target().cloned();
             state.surfaces.get_mut(&id).is_some_and(|surface| {
-                surface
-                    .damage
-                    .mark(DirtyRect {
-                        x: x as u32,
-                        y: y as u32,
-                        width: width as u32,
-                        height: height as u32,
-                    })
-                    .is_err()
+                let rect = DirtyRect {
+                    x: x as u32,
+                    y: y as u32,
+                    width: width as u32,
+                    height: height as u32,
+                };
+                if selective {
+                    let crop = target.as_ref().filter(|target| {
+                        target.monitor.id.channel == id && target.epoch == surface.epoch
+                    });
+                    surface
+                        .damage
+                        .mark_selected(rect, crop.map(crate::frame::selection::crop))
+                } else {
+                    surface.damage.mark(rect)
+                }
+                .is_err()
             })
         };
         if invalid {

@@ -577,6 +577,39 @@ pub fn encode_cursor_packet(session_id: &str, event: &RemoteCursorEvent) -> io::
     })
 }
 
+/// Transfer cursor pixels to the writer without changing the wire format.
+pub fn encode_cursor_packet_owned(
+    session_id: &str,
+    event: RemoteCursorEvent,
+) -> io::Result<Packet> {
+    let RemoteCursorEvent::Shape(shape) = event else {
+        return encode_cursor_packet(session_id, &event);
+    };
+    let mut payload = Vec::with_capacity(36 + session_id.len());
+    put_session(&mut payload, session_id)?;
+    payload.push(1);
+    payload.extend_from_slice(&shape.shape_id.to_le_bytes());
+    for value in [shape.width, shape.height, shape.hotspot.x, shape.hotspot.y] {
+        put_u32(&mut payload, value);
+    }
+    put_u32(
+        &mut payload,
+        u32::try_from(shape.pixels.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cursor is too large"))?,
+    );
+    if payload.len().saturating_add(shape.pixels.len()) > CURSOR_PAYLOAD_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cursor exceeds limit",
+        ));
+    }
+    Ok(Packet {
+        packet_type: PacketType::Cursor,
+        payload: payload.into(),
+        body: shape.pixels,
+    })
+}
+
 fn decode_cursor_payload(packet: &Packet) -> io::Result<(String, RemoteCursorEvent, usize)> {
     if packet.packet_type != PacketType::Cursor {
         return Err(io::Error::new(
@@ -608,7 +641,18 @@ fn decode_cursor_payload(packet: &Packet) -> io::Result<(String, RemoteCursorEve
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "cursor dimensions overflow")
                 })?;
-            if data_len != expected || packet.payload.len().saturating_sub(offset) != data_len {
+            let inline = packet.payload.len().saturating_sub(offset);
+            let actual = if packet.body.is_empty() {
+                inline
+            } else if inline == 0 {
+                packet.body.len()
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "split cursor pixels",
+                ));
+            };
+            if data_len != expected || actual != data_len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid cursor payload length",
@@ -636,7 +680,9 @@ fn decode_cursor_payload(packet: &Packet) -> io::Result<(String, RemoteCursorEve
             ));
         }
     };
-    if !matches!(event, RemoteCursorEvent::Shape(_)) && offset != packet.payload.len() {
+    if !matches!(event, RemoteCursorEvent::Shape(_))
+        && (offset != packet.payload.len() || !packet.body.is_empty())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "trailing cursor event payload",
@@ -646,20 +692,17 @@ fn decode_cursor_payload(packet: &Packet) -> io::Result<(String, RemoteCursorEve
 }
 
 pub fn decode_cursor_packet(packet: &Packet) -> io::Result<(String, RemoteCursorEvent)> {
-    let (session_id, mut event, offset) = decode_cursor_payload(packet)?;
-    if let RemoteCursorEvent::Shape(shape) = &mut event {
-        shape.pixels = packet.payload.clone().skip(offset);
-    }
-    Ok((session_id, event))
+    decode_cursor_packet_owned(packet.clone())
 }
 
 pub fn decode_cursor_packet_owned(packet: Packet) -> io::Result<(String, RemoteCursorEvent)> {
-    if !packet.body.is_empty() {
-        return decode_cursor_packet(&packet);
-    }
     let (session_id, mut event, offset) = decode_cursor_payload(&packet)?;
     if let RemoteCursorEvent::Shape(shape) = &mut event {
-        shape.pixels = packet.payload.skip(offset);
+        shape.pixels = if packet.body.is_empty() {
+            packet.payload.skip(offset)
+        } else {
+            packet.body
+        };
     }
     Ok((session_id, event))
 }
@@ -896,6 +939,34 @@ mod tests {
                 ("rdp".to_string(), event)
             );
         }
+    }
+
+    #[test]
+    fn owned_cursor_keeps_pixel_allocation_and_existing_wire_format() {
+        let pixels: crate::PixelBuffer = vec![23; 16].into();
+        let address = pixels.as_ptr();
+        let event = RemoteCursorEvent::Shape(CursorShape {
+            shape_id: 1,
+            width: 2,
+            height: 2,
+            hotspot: RemotePoint { x: 0, y: 0 },
+            pixels,
+        });
+        let inline = encode_cursor_packet("vnc", &event).unwrap();
+        let owned = crate::ipc::encode_cursor_packet_owned("vnc", event.clone()).unwrap();
+        assert_eq!(address, owned.body.as_ptr());
+        assert_eq!(decode_cursor_packet_owned(owned.clone()).unwrap().1, event);
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        write_packet(&mut before, &inline).unwrap();
+        write_packet(&mut after, &owned).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(
+            decode_cursor_packet_owned(read_packet(&mut Cursor::new(after)).unwrap().unwrap())
+                .unwrap()
+                .1,
+            event
+        );
     }
 
     #[test]

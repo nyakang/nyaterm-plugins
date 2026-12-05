@@ -10,8 +10,13 @@
 //! (`view_only`, `shared`, clipboard enablement). The application must not be the
 //! only thing enforcing them.
 
+mod output;
+#[cfg(test)]
+mod performance_tests;
+
+use output::{OutputReceiver, OutputSender};
 use std::collections::VecDeque;
-use std::io::{self, BufWriter, Write as _};
+use std::io::{self, BufWriter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex,
@@ -20,6 +25,7 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use vnc::event_memory::PixelLease;
 
 use nyaterm_remote_desktop::{
     CursorShape, CursorVisibility, MAX_VNC_CLIPBOARD_TEXT_BYTES, MAX_VNC_FRAMEBUFFER_HEIGHT,
@@ -27,7 +33,7 @@ use nyaterm_remote_desktop::{
     RemoteFrameEvent, RemotePoint, RemotePointerButton, RemotePointerEvent, RemoteWheelAxis,
     VNC_PROTOCOL_VERSION, VncControlMessage, VncError, VncErrorKind, VncInputEvent,
     VncSecurityMode, VncServerCapabilities, VncServerKeyRequest, VncSessionConfig, VncSessionState,
-    decode_vnc_control, encode_cursor_packet, encode_frame_packet_owned, encode_vnc_control,
+    decode_vnc_control, encode_cursor_packet_owned, encode_frame_packet_owned, encode_vnc_control,
     read_packet, validate_committed_text, write_packet_into,
 };
 use tokio::net::TcpStream;
@@ -49,7 +55,8 @@ const RELIABLE_WORKER_COMMAND_LIMIT: usize = 256;
 
 enum Outbound {
     Control(VncControlMessage),
-    Packet(Packet),
+    Packet(Packet, Option<PixelLease>),
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 enum WorkerCommand {
@@ -75,6 +82,7 @@ struct WorkerMailboxState {
 struct WorkerMailbox {
     state: Mutex<WorkerMailboxState>,
     changed: Notify,
+    closed: Notify,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +97,7 @@ impl WorkerMailbox {
         Self {
             state: Mutex::new(WorkerMailboxState::default()),
             changed: Notify::new(),
+            closed: Notify::new(),
         }
     }
 
@@ -138,6 +147,19 @@ impl WorkerMailbox {
             state.latest_move = None;
         }
         self.changed.notify_waiters();
+        self.closed.notify_waiters();
+    }
+
+    async fn wait_closed(&self) {
+        loop {
+            let closed = self.closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if self.state.lock().unwrap_or_else(|p| p.into_inner()).closed {
+                return;
+            }
+            closed.await;
+        }
     }
 
     fn try_pop(&self) -> Option<WorkerCommand> {
@@ -294,7 +316,7 @@ fn validate_active_session_id(active_session_id: Option<&str>, received: &str) -
 }
 
 fn run() -> io::Result<()> {
-    let (output_tx, output_rx) = mpsc::sync_channel(1);
+    let (output_tx, output_rx) = output::channel();
     let writer = spawn_stdout_writer(output_rx)?;
     let mut stdin = io::stdin().lock();
     let mut session: Option<Session> = None;
@@ -497,48 +519,65 @@ fn run() -> io::Result<()> {
         .map_err(|_| io::Error::other("the VNC helper stdout writer panicked"))?
 }
 
-/// Pump outbound packets to stdout.
-///
-/// Everything already queued is coalesced into one buffered write and flushed
-/// only once the queue drains. A single framebuffer update can carry up to
-/// `max_rectangles_per_update` rectangles, so flushing per packet would turn one
-/// update into a thousand write syscalls. Latency is unchanged: whenever the
-/// producer is not ahead, each packet is flushed immediately.
-fn spawn_stdout_writer(
-    output_rx: mpsc::Receiver<Outbound>,
-) -> io::Result<JoinHandle<io::Result<()>>> {
+/// One ordered writer flushes bounded batches. Pixel credit includes buffered
+/// bytes and is released only after the batch reaches the application's pipe.
+fn spawn_stdout_writer(output_rx: OutputReceiver) -> io::Result<JoinHandle<io::Result<()>>> {
     thread::Builder::new()
-        .name("nyaterm-vnc-stdout".to_string())
+        .name("nyaterm-vnc-stdout".into())
         .spawn(move || {
             let mut stdout = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, io::stdout().lock());
-            while let Ok(outbound) = output_rx.recv() {
-                write_outbound(&mut stdout, outbound)?;
-                loop {
-                    match output_rx.try_recv() {
-                        Ok(outbound) => write_outbound(&mut stdout, outbound)?,
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => return stdout.flush(),
-                    }
-                }
-                stdout.flush()?;
-            }
-            stdout.flush()
+            pump_output(output_rx, &mut stdout)
         })
 }
 
-fn write_outbound(writer: &mut impl io::Write, outbound: Outbound) -> io::Result<()> {
-    let packet = match outbound {
-        Outbound::Control(message) => encode_vnc_control(&message)?,
-        Outbound::Packet(packet) => packet,
-    };
-    write_packet_into(writer, &packet)
+fn pump_output(output_rx: OutputReceiver, writer: &mut impl io::Write) -> io::Result<()> {
+    while let Ok(outbound) = output_rx.recv() {
+        let mut pending = vec![write_outbound(writer, outbound)?];
+        for _ in 0..31 {
+            match output_rx.try_recv() {
+                Ok(outbound) => pending.push(write_outbound(writer, outbound)?),
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        writer.flush()?;
+        // A reconnect barrier cannot complete while an earlier pixel lease is
+        // retained. Its next decoder starts only after the old budget is empty.
+        for pending in pending {
+            drop(pending.pixels);
+            if let Some(flushed) = pending.flushed {
+                let _ = flushed.send(());
+            }
+        }
+    }
+    writer.flush()
 }
 
-fn spawn_session(
-    session_id: String,
-    config: VncSessionConfig,
-    output_tx: mpsc::SyncSender<Outbound>,
-) -> Session {
+struct PendingWrite {
+    pixels: Option<PixelLease>,
+    flushed: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+fn write_outbound(writer: &mut impl io::Write, outbound: Outbound) -> io::Result<PendingWrite> {
+    let (packet, pixels) = match outbound {
+        Outbound::Control(message) => (encode_vnc_control(&message)?, None),
+        Outbound::Packet(packet, lease) => (packet, lease),
+        Outbound::Flush(flushed) => {
+            return Ok(PendingWrite {
+                pixels: None,
+                flushed: Some(flushed),
+            });
+        }
+    };
+    let result = write_packet_into(writer, &packet);
+    drop(packet);
+    result?;
+    Ok(PendingWrite {
+        pixels,
+        flushed: None,
+    })
+}
+
+fn spawn_session(session_id: String, config: VncSessionConfig, output_tx: OutputSender) -> Session {
     let close_requested = Arc::new(AtomicBool::new(false));
     let mailbox = Arc::new(WorkerMailbox::new());
     let worker = spawn_worker(
@@ -575,7 +614,7 @@ fn close_session(mut session: Session) {
 fn spawn_worker(
     session_id: String,
     config: VncSessionConfig,
-    output_tx: mpsc::SyncSender<Outbound>,
+    output_tx: OutputSender,
     close_requested: Arc<AtomicBool>,
     mailbox: Arc<WorkerMailbox>,
 ) -> JoinHandle<()> {
@@ -590,14 +629,14 @@ fn spawn_worker(
                     runtime.block_on(run_worker(&mut output, &config, &close_requested, mailbox));
                 }
                 Err(error) => {
-                    let _ = output_tx.send(Outbound::Control(VncControlMessage::Error {
+                    let _ = output_tx.try_control(VncControlMessage::Error {
                         session_id,
                         error: VncError::new(
                             VncErrorKind::Internal,
                             format!("failed to start the VNC runtime: {error}"),
                         ),
                         fatal: true,
-                    }));
+                    });
                 }
             }));
             if let Err(payload) = result {
@@ -614,7 +653,7 @@ fn spawn_worker(
 /// ever moves forward.
 struct SessionOutput {
     session_id: String,
-    output_tx: mpsc::SyncSender<Outbound>,
+    output_tx: OutputSender,
     epoch: u64,
     generation: u64,
     cursor_shape_id: u64,
@@ -623,7 +662,7 @@ struct SessionOutput {
 }
 
 impl SessionOutput {
-    fn new(session_id: String, output_tx: mpsc::SyncSender<Outbound>) -> Self {
+    fn new(session_id: String, output_tx: OutputSender) -> Self {
         Self {
             session_id,
             output_tx,
@@ -635,17 +674,30 @@ impl SessionOutput {
         }
     }
 
-    fn send(&self, outbound: Outbound) -> Result<(), VncError> {
+    async fn send(&self, outbound: Outbound) -> Result<(), VncError> {
         self.output_tx
             .send(outbound)
+            .await
             .map_err(|_| VncError::new(VncErrorKind::Ipc, "the VNC helper stdout writer stopped"))
     }
 
-    fn control(&self, message: VncControlMessage) -> Result<(), VncError> {
-        self.send(Outbound::Control(message))
+    async fn flushed(&self) -> Result<(), VncError> {
+        let (sent, received) = tokio::sync::oneshot::channel();
+        self.send(Outbound::Flush(sent)).await?;
+        received
+            .await
+            .map_err(|_| VncError::new(VncErrorKind::Ipc, "VNC stdout flush failed"))
     }
 
-    fn state(&mut self, state: VncSessionState, message: Option<String>) -> Result<(), VncError> {
+    async fn control(&self, message: VncControlMessage) -> Result<(), VncError> {
+        self.send(Outbound::Control(message)).await
+    }
+
+    async fn state(
+        &mut self,
+        state: VncSessionState,
+        message: Option<String>,
+    ) -> Result<(), VncError> {
         if self.last_state == Some(state) && message.is_none() {
             return Ok(());
         }
@@ -653,20 +705,23 @@ impl SessionOutput {
             session_id: self.session_id.clone(),
             state,
             message,
-        })?;
+        })
+        .await?;
         self.last_state = Some(state);
         Ok(())
     }
 
-    fn error(&self, error: VncError, fatal: bool) {
-        let _ = self.control(VncControlMessage::Error {
-            session_id: self.session_id.clone(),
-            error,
-            fatal,
-        });
+    async fn error(&self, error: VncError, fatal: bool) {
+        let _ = self
+            .control(VncControlMessage::Error {
+                session_id: self.session_id.clone(),
+                error,
+                fatal,
+            })
+            .await;
     }
 
-    fn reset(&mut self, width: u32, height: u32) -> Result<u64, VncError> {
+    async fn reset(&mut self, width: u32, height: u32) -> Result<u64, VncError> {
         self.epoch = self.epoch.saturating_add(1).max(1);
         self.update_sequence = 0;
         self.control(VncControlMessage::DesktopReset {
@@ -674,31 +729,55 @@ impl SessionOutput {
             epoch: self.epoch,
             width,
             height,
-        })?;
+        })
+        .await?;
         Ok(self.epoch)
     }
 
-    fn frame(&self, frame: RemoteFrameEvent) -> Result<(), VncError> {
+    async fn frame(
+        &self,
+        frame: RemoteFrameEvent,
+        lease: Option<PixelLease>,
+    ) -> Result<(), VncError> {
         let packet = encode_frame_packet_owned(&self.session_id, frame)
             .map_err(|error| VncError::new(VncErrorKind::Ipc, error.to_string()))?;
-        self.send(Outbound::Packet(packet))
+        self.send(Outbound::Packet(packet, lease)).await
     }
 
-    fn cursor(&self, cursor: &RemoteCursorEvent) -> Result<(), VncError> {
-        let packet = encode_cursor_packet(&self.session_id, cursor)
+    async fn cursor(
+        &self,
+        cursor: RemoteCursorEvent,
+        lease: Option<PixelLease>,
+    ) -> Result<(), VncError> {
+        let packet = encode_cursor_packet_owned(&self.session_id, cursor)
             .map_err(|error| VncError::new(VncErrorKind::Ipc, error.to_string()))?;
-        self.send(Outbound::Packet(packet))
+        self.send(Outbound::Packet(packet, lease)).await
     }
 
-    fn clipboard(&self, text: String) -> Result<(), VncError> {
+    async fn clipboard(&self, text: String) -> Result<(), VncError> {
         self.control(VncControlMessage::Clipboard {
             session_id: self.session_id.clone(),
             text,
         })
+        .await
     }
 }
 
 async fn run_worker(
+    output: &mut SessionOutput,
+    config: &VncSessionConfig,
+    close_requested: &AtomicBool,
+    mailbox: Arc<WorkerMailbox>,
+) {
+    // Cancellation covers connection/authentication, reconnect delay, and output
+    // backpressure as well as the active session. It must not wait for stdout.
+    tokio::select! {
+        _ = mailbox.wait_closed() => {}
+        _ = run_worker_open(output, config, close_requested, Arc::clone(&mailbox)) => {}
+    }
+}
+
+async fn run_worker_open(
     output: &mut SessionOutput,
     config: &VncSessionConfig,
     close_requested: &AtomicBool,
@@ -716,7 +795,10 @@ async fn run_worker(
         } else {
             VncSessionState::Reconnecting
         };
-        if output.state(connecting_state, None).is_err() {
+        if output.state(connecting_state, None).await.is_err() {
+            return;
+        }
+        if attempt > 0 && output.flushed().await.is_err() {
             return;
         }
         let result = run_generation(output, config, Arc::clone(&mailbox), close_requested).await;
@@ -732,7 +814,7 @@ async fn run_worker(
                     || !config.reconnect.enabled
                     || attempt >= config.reconnect.max_attempts
                 {
-                    output.error(error, true);
+                    output.error(error, true).await;
                     return;
                 }
                 attempt += 1;
@@ -776,7 +858,7 @@ async fn run_generation(
             .await
             .map_err(|error| VncError::new(VncErrorKind::Transport, error.to_string()))?;
     }
-    output.state(VncSessionState::Authenticating, None)?;
+    output.state(VncSessionState::Authenticating, None).await?;
     let auth_password = Zeroizing::new(
         config
             .password
@@ -829,6 +911,7 @@ async fn run_generation(
                     .send(Outbound::Control(VncControlMessage::ServerKeyRequest(
                         request.clone(),
                     )))
+                    .await
                     .map_err(|_| {
                         vnc::VncError::Ra2ServerKeyRejected("verification channel closed".into())
                     })?;
@@ -860,6 +943,7 @@ async fn run_generation(
         .set_pixel_format(VncPixelFormat::rgba())
         .set_limits(vnc_limits())
         .add_encoding(VncEncoding::DesktopSizePseudo)
+        .add_encoding(VncEncoding::ContinuousUpdatesPseudo)
         .add_encoding(VncEncoding::CursorPseudo)
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::Tight)
@@ -886,78 +970,142 @@ async fn run_generation(
         .ok()
         .and_then(|mut request| request.take())
     {
-        output.control(VncControlMessage::ServerKeyAuthenticated(request))?;
+        output
+            .control(VncControlMessage::ServerKeyAuthenticated(request))
+            .await?;
     }
-    output.state(VncSessionState::Negotiating, None)?;
-    let mut pressed_keys = Vec::new();
-    let mut pointer_state = VncPointerState::default();
+    output.state(VncSessionState::Negotiating, None).await?;
+    run_connected(output, client, config, mailbox).await
+}
+
+async fn run_connected(
+    output: &mut SessionOutput,
+    client: VncClient,
+    config: &VncSessionConfig,
+    mailbox: Arc<WorkerMailbox>,
+) -> Result<(), VncError> {
+    let mut input = InputTask(tokio::spawn(run_input_loop(
+        client.clone(),
+        config.clone(),
+        mailbox,
+    )));
+    // The image future may be suspended waiting for bounded stdout capacity.
+    // Input has its own task, and completion cancels that entire image future.
+    let result = tokio::select! {
+        result = run_image_loop(output, &client) => result,
+        result = &mut input.0 => result.unwrap_or_else(|_| {
+            Err(VncError::new(VncErrorKind::Internal, "VNC input task stopped"))
+        }),
+    };
+    input.0.abort();
+    let _ = client.close().await;
+    result
+}
+
+struct InputTask(tokio::task::JoinHandle<Result<(), VncError>>);
+
+impl Drop for InputTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RefreshMode {
+    #[default]
+    Polling,
+    Continuous,
+    Fallback,
+}
+
+async fn run_image_loop(output: &mut SessionOutput, client: &VncClient) -> Result<(), VncError> {
+    let mut mode = RefreshMode::default();
     let mut refresh_due = false;
     let mut last_refresh_request = tokio::time::Instant::now();
     let refresh_delay = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(refresh_delay);
     loop {
-        if close_requested.load(Ordering::Acquire) {
-            release_all_inputs(&client, &mut pressed_keys, &mut pointer_state).await;
-            let _ = client.close().await;
-            return Ok(());
-        }
         tokio::select! {
-            event = client.recv_event() => {
-                let event = event.map_err(classify_vnc_error)?;
-                let complete = matches!(event, VncEvent::FramebufferUpdateComplete);
-                handle_vnc_event(output, event)?;
-                if complete {
-                    refresh_due = true;
-                    refresh_delay.as_mut().reset(last_refresh_request + UPDATE_REQUEST_INTERVAL);
+            event = client.recv_event_with_lease() => {
+                let (event, lease) = event.map_err(classify_vnc_error)?.into_parts();
+                match &event {
+                    VncEvent::EndOfContinuousUpdates if mode == RefreshMode::Polling => {
+                        client.set_continuous_updates(true).await.map_err(classify_vnc_error)?;
+                        mode = RefreshMode::Continuous;
+                        refresh_due = false;
+                    }
+                    VncEvent::EndOfContinuousUpdates => {
+                        // A later end is a server stop, not a new negotiation.
+                        // Poll until reconnect rather than repeatedly re-enabling.
+                        mode = RefreshMode::Fallback;
+                        refresh_due = true;
+                        refresh_delay.as_mut().reset(tokio::time::Instant::now());
+                    }
+                    VncEvent::SetResolution(_) if mode == RefreshMode::Continuous => {
+                        client.set_continuous_updates(true).await.map_err(classify_vnc_error)?;
+                    }
+                    VncEvent::FramebufferUpdateComplete if mode != RefreshMode::Continuous => {
+                        refresh_due = true;
+                        refresh_delay.as_mut().reset(last_refresh_request + UPDATE_REQUEST_INTERVAL);
+                    }
+                    _ => {}
                 }
+                handle_vnc_event(output, event, lease).await?;
             }
             _ = &mut refresh_delay, if refresh_due => {
                 client.input(X11Event::Refresh).await.map_err(classify_vnc_error)?;
                 last_refresh_request = tokio::time::Instant::now();
                 refresh_due = false;
             }
-            command = recv_worker_command(Arc::clone(&mailbox)) => {
-                match command {
-                    // view_only and clipboard.enabled are enforced here, not only
-                    // in the application: this process is the authority.
-                    Some(WorkerCommand::Input(batch))
-                        if server_write_allowed(
-                            config.view_only,
-                            config.clipboard.enabled,
-                            ServerWriteKind::Input,
-                        ) =>
-                    {
-                        send_vnc_input_batch(
-                            &client,
-                            batch,
-                            &mut pressed_keys,
-                            &mut pointer_state,
-                        )
-                        .await?;
-                    }
-                    Some(WorkerCommand::Input(_)) => {}
-                    Some(WorkerCommand::Clipboard(text))
-                        if server_write_allowed(
-                            config.view_only,
-                            config.clipboard.enabled,
-                            ServerWriteKind::Clipboard,
-                        ) =>
-                    {
-                        client.input(X11Event::CopyText(text)).await.map_err(classify_vnc_error)?;
-                    }
-                    Some(WorkerCommand::Clipboard(_)) => {}
-                    Some(WorkerCommand::FullRefresh) => {
-                        client.input(X11Event::FullRefresh).await.map_err(classify_vnc_error)?;
-                    }
-                    Some(WorkerCommand::ReleaseAllInputs) => {
-                        release_all_inputs(&client, &mut pressed_keys, &mut pointer_state).await;
-                    }
-                    Some(WorkerCommand::Close) | None => {
-                        release_all_inputs(&client, &mut pressed_keys, &mut pointer_state).await;
-                        let _ = client.close().await;
-                        return Ok(());
-                    }
-                }
+        }
+    }
+}
+
+async fn run_input_loop(
+    client: VncClient,
+    config: VncSessionConfig,
+    mailbox: Arc<WorkerMailbox>,
+) -> Result<(), VncError> {
+    let mut pressed_keys = Vec::new();
+    let mut pointer_state = VncPointerState::default();
+    loop {
+        match recv_worker_command(Arc::clone(&mailbox)).await {
+            // This process remains the authority for view-only and clipboard policy.
+            Some(WorkerCommand::Input(batch))
+                if server_write_allowed(
+                    config.view_only,
+                    config.clipboard.enabled,
+                    ServerWriteKind::Input,
+                ) =>
+            {
+                send_vnc_input_batch(&client, batch, &mut pressed_keys, &mut pointer_state).await?;
+            }
+            Some(WorkerCommand::Input(_)) => {}
+            Some(WorkerCommand::Clipboard(text))
+                if server_write_allowed(
+                    config.view_only,
+                    config.clipboard.enabled,
+                    ServerWriteKind::Clipboard,
+                ) =>
+            {
+                client
+                    .input(X11Event::CopyText(text))
+                    .await
+                    .map_err(classify_vnc_error)?;
+            }
+            Some(WorkerCommand::Clipboard(_)) => {}
+            Some(WorkerCommand::FullRefresh) => {
+                client
+                    .input(X11Event::FullRefresh)
+                    .await
+                    .map_err(classify_vnc_error)?;
+            }
+            Some(WorkerCommand::ReleaseAllInputs) => {
+                release_all_inputs(&client, &mut pressed_keys, &mut pointer_state).await;
+            }
+            Some(WorkerCommand::Close) | None => {
+                release_all_inputs(&client, &mut pressed_keys, &mut pointer_state).await;
+                return Ok(());
             }
         }
     }
@@ -966,6 +1114,8 @@ async fn run_generation(
 async fn recv_worker_command(mailbox: Arc<WorkerMailbox>) -> Option<WorkerCommand> {
     loop {
         let changed = mailbox.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         if let Some(command) = mailbox.try_pop() {
             return Some(command);
         }
@@ -973,11 +1123,15 @@ async fn recv_worker_command(mailbox: Arc<WorkerMailbox>) -> Option<WorkerComman
     }
 }
 
-fn handle_vnc_event(output: &mut SessionOutput, event: VncEvent) -> Result<(), VncError> {
+async fn handle_vnc_event(
+    output: &mut SessionOutput,
+    event: VncEvent,
+    lease: Option<PixelLease>,
+) -> Result<(), VncError> {
     match event {
         VncEvent::SetResolution(Screen { width, height }) => {
             validate_framebuffer_dimensions(u32::from(width), u32::from(height))?;
-            output.reset(u32::from(width), u32::from(height))?;
+            output.reset(u32::from(width), u32::from(height)).await?;
         }
         VncEvent::RawImage(rect, mut pixels) => {
             rgba_to_bgra(&mut pixels);
@@ -987,7 +1141,7 @@ fn handle_vnc_event(output: &mut SessionOutput, event: VncEvent) -> Result<(), V
                 let width = u32::from(rect.x) + u32::from(rect.width);
                 let height = u32::from(rect.y) + u32::from(rect.height);
                 validate_framebuffer_dimensions(width, height)?;
-                output.reset(width, height)?
+                output.reset(width, height).await?
             } else {
                 output.epoch
             };
@@ -1003,21 +1157,23 @@ fn handle_vnc_event(output: &mut SessionOutput, event: VncEvent) -> Result<(), V
                 format: PixelFormat::Bgra8,
                 pixels: pixels.into(),
             };
-            output.frame(frame)?;
-            output.state(VncSessionState::Connected, None)?;
+            output.frame(frame, lease).await?;
+            output.state(VncSessionState::Connected, None).await?;
         }
         VncEvent::FramebufferUpdateComplete => {
             output.update_sequence = output.update_sequence.checked_add(1).ok_or_else(|| {
                 VncError::new(VncErrorKind::Protocol, "VNC update sequence exhausted")
             })?;
-            output.control(VncControlMessage::FrameUpdateComplete {
-                session_id: output.session_id.clone(),
-                epoch: output.epoch,
-                sequence: output.update_sequence,
-            })?;
+            output
+                .control(VncControlMessage::FrameUpdateComplete {
+                    session_id: output.session_id.clone(),
+                    epoch: output.epoch,
+                    sequence: output.update_sequence,
+                })
+                .await?;
         }
         VncEvent::Text(text) if is_latin1_within_limit(&text) => {
-            output.clipboard(text)?;
+            output.clipboard(text).await?;
         }
         VncEvent::Error(message) => {
             return Err(VncError::new(VncErrorKind::Protocol, message));
@@ -1032,9 +1188,12 @@ fn handle_vnc_event(output: &mut SessionOutput, event: VncEvent) -> Result<(), V
             let width = u32::from(rect.width);
             let height = u32::from(rect.height);
             if width == 0 || height == 0 {
-                output.cursor(&RemoteCursorEvent::Visibility(CursorVisibility {
-                    visible: false,
-                }))?;
+                output
+                    .cursor(
+                        RemoteCursorEvent::Visibility(CursorVisibility { visible: false }),
+                        lease,
+                    )
+                    .await?;
                 return Ok(());
             }
             let expected = usize::try_from(width)
@@ -1056,19 +1215,27 @@ fn handle_vnc_event(output: &mut SessionOutput, event: VncEvent) -> Result<(), V
             }
             rgba_to_bgra(&mut pixels);
             output.cursor_shape_id = output.cursor_shape_id.wrapping_add(1).max(1);
-            output.cursor(&RemoteCursorEvent::Shape(CursorShape {
-                shape_id: output.cursor_shape_id,
-                width,
-                height,
-                hotspot: RemotePoint {
-                    x: u32::from(rect.x),
-                    y: u32::from(rect.y),
-                },
-                pixels: pixels.into(),
-            }))?;
-            output.cursor(&RemoteCursorEvent::Visibility(CursorVisibility {
-                visible: true,
-            }))?;
+            output
+                .cursor(
+                    RemoteCursorEvent::Shape(CursorShape {
+                        shape_id: output.cursor_shape_id,
+                        width,
+                        height,
+                        hotspot: RemotePoint {
+                            x: u32::from(rect.x),
+                            y: u32::from(rect.y),
+                        },
+                        pixels: pixels.into(),
+                    }),
+                    lease.clone(),
+                )
+                .await?;
+            output
+                .cursor(
+                    RemoteCursorEvent::Visibility(CursorVisibility { visible: true }),
+                    lease.clone(),
+                )
+                .await?;
         }
         VncEvent::Copy(_, _) => {
             return Err(VncError::new(
@@ -1412,17 +1579,14 @@ fn is_latin1_within_limit(text: &str) -> bool {
     text.len() <= MAX_VNC_CLIPBOARD_TEXT_BYTES && text.chars().all(|ch| u32::from(ch) <= 0xff)
 }
 
-fn send_control(
-    output_tx: &mpsc::SyncSender<Outbound>,
-    message: VncControlMessage,
-) -> io::Result<()> {
+fn send_control(output_tx: &OutputSender, message: VncControlMessage) -> io::Result<()> {
     output_tx
-        .send(Outbound::Control(message))
+        .try_control(message)
         .map_err(|_| io::Error::other("the VNC helper stdout writer stopped"))
 }
 
 fn send_error(
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     session_id: &str,
     kind: VncErrorKind,
     message: &str,
@@ -1443,7 +1607,7 @@ fn send_error(
 /// Without this the worker thread would die silently and the session would hang
 /// in whatever state it last reported.
 fn report_panic(
-    output_tx: &mpsc::SyncSender<Outbound>,
+    output_tx: &OutputSender,
     session_id: &str,
     payload: Box<dyn std::any::Any + Send>,
 ) {
@@ -1457,19 +1621,19 @@ fn report_panic(
     // One line, bounded: this crosses the IPC channel as a JSON string.
     let detail = detail.replace(['\r', '\n'], " ");
     let detail = detail.chars().take(512).collect::<String>();
-    let _ = output_tx.send(Outbound::Control(VncControlMessage::Error {
+    let _ = output_tx.try_control(VncControlMessage::Error {
         session_id: session_id.to_string(),
         error: VncError::new(
             VncErrorKind::HelperCrashed,
             format!("VNC decoder panicked: {detail}"),
         ),
         fatal: true,
-    }));
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use crate::output;
 
     use nyaterm_remote_desktop::{
         CursorVisibility, MAX_COMMITTED_TEXT_BYTES, MAX_VNC_CLIPBOARD_TEXT_BYTES,
@@ -1499,7 +1663,7 @@ mod tests {
 
     #[test]
     fn panic_payloads_are_reported_as_a_fatal_single_line_error() {
-        let (output_tx, output_rx) = mpsc::sync_channel(1);
+        let (output_tx, output_rx) = output::channel_with_limit(1);
         report_panic(
             &output_tx,
             "session",
@@ -1559,9 +1723,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn connected_is_emitted_once_per_generation_and_survives_desktop_resets() {
-        let (tx, rx) = mpsc::sync_channel(8);
+    #[tokio::test]
+    async fn connected_is_emitted_once_per_generation_and_survives_desktop_resets() {
+        let (tx, rx) = output::channel_with_limit(8);
         let mut output = SessionOutput::new("session".into(), tx);
         let rect = Rect {
             x: 0,
@@ -1572,6 +1736,7 @@ mod tests {
         for _ in 0..2 {
             output
                 .state(nyaterm_remote_desktop::VncSessionState::Negotiating, None)
+                .await
                 .unwrap();
             for _ in 0..3 {
                 // A resize must not re-announce a connection either.
@@ -1581,11 +1746,15 @@ mod tests {
                         width: 1,
                         height: 1,
                     }),
+                    None,
                 )
+                .await
                 .unwrap();
-                handle_vnc_event(&mut output, VncEvent::RawImage(rect, vec![0; 4])).unwrap();
+                handle_vnc_event(&mut output, VncEvent::RawImage(rect, vec![0; 4]), None)
+                    .await
+                    .unwrap();
             }
-            let messages = rx.try_iter().collect::<Vec<_>>();
+            let messages = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
             assert_eq!(messages.len(), 8);
             assert_eq!(
                 messages
@@ -1652,9 +1821,9 @@ mod tests {
         assert!(validate_framebuffer_dimensions(1920, 4321).is_err());
     }
 
-    #[test]
-    fn cursor_events_preserve_hotspot_convert_bgra_and_toggle_visibility() {
-        let (output_tx, output_rx) = mpsc::sync_channel(3);
+    #[tokio::test]
+    async fn cursor_events_preserve_hotspot_convert_bgra_and_toggle_visibility() {
+        let (output_tx, output_rx) = output::channel_with_limit(3);
         let mut output = SessionOutput::new("session".to_string(), output_tx);
         handle_vnc_event(
             &mut output,
@@ -1667,10 +1836,12 @@ mod tests {
                 },
                 vec![10, 20, 30, 128],
             ),
+            None,
         )
+        .await
         .expect("cursor shape");
 
-        let Outbound::Packet(shape_packet) = output_rx.recv().expect("shape packet") else {
+        let Outbound::Packet(shape_packet, _) = output_rx.recv().expect("shape packet") else {
             panic!("expected cursor shape packet");
         };
         let (session_id, shape) =
@@ -1683,7 +1854,8 @@ mod tests {
         assert_eq!(shape.hotspot, RemotePoint { x: 2, y: 3 });
         assert_eq!(shape.pixels, vec![30, 20, 10, 128]);
 
-        let Outbound::Packet(visible_packet) = output_rx.recv().expect("visibility packet") else {
+        let Outbound::Packet(visible_packet, _) = output_rx.recv().expect("visibility packet")
+        else {
             panic!("expected cursor visibility packet");
         };
         assert_eq!(
@@ -1704,9 +1876,11 @@ mod tests {
                 },
                 Vec::new(),
             ),
+            None,
         )
+        .await
         .expect("hidden cursor");
-        let Outbound::Packet(hidden_packet) = output_rx.recv().expect("hidden packet") else {
+        let Outbound::Packet(hidden_packet, _) = output_rx.recv().expect("hidden packet") else {
             panic!("expected hidden cursor packet");
         };
         assert_eq!(

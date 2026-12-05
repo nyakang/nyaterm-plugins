@@ -8,7 +8,7 @@ import tempfile
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from components import IDS, MAX_ARCHIVE, PLATFORMS, component_platforms, digest, inspect, verify_signature
+from components import IDS, MAX_ARCHIVE, component_platforms, digest, inspect, verify_signature
 
 INDEX = "https://downloads.nyaterm.app/native/v1/index.json"
 
@@ -33,7 +33,7 @@ def verify(components, version):
         root = Path(temporary)
         index = root / "index.json"
         releases = []
-        indices = {INDEX.replace("/index.json", f"/{c}/index.json") if c in ("x11", "mtp") else INDEX for c in components}
+        indices = {INDEX.replace("/index.json", f"/{c}/index.json") if c in {"x11", "browser", "mtp"} else INDEX for c in components}
         for url in sorted(indices):
             download(url, index, 4 * 1024 * 1024)
             envelope = json.loads(index.read_text(encoding="utf-8"))
@@ -41,9 +41,7 @@ def verify(components, version):
             catalog = json.loads(envelope["index"])
             if catalog["schema_version"] != 1: raise ValueError("unsupported index")
             for release in catalog["releases"]:
-                component = release["component"]
-                expected_index = INDEX.replace("/index.json", f"/{component}/index.json") if component in ("x11", "mtp") else INDEX
-                if url != expected_index:
+                if (INDEX.replace("/index.json", f"/{release['component']}/index.json") if release["component"] in {"x11", "browser", "mtp"} else INDEX) != url:
                     raise ValueError("component in incompatible public index")
                 if release["component"] in components and release["version"] == version:
                     releases.append(release)

@@ -25,7 +25,7 @@ struct ProtocolHarness {
     bridge: Arc<ClipboardBridge>,
     client: CliprdrClient,
     messages: mpsc::Receiver<ClipboardMessage>,
-    output: mpsc::Receiver<Outbound>,
+    output: crate::output::OutputReceiver,
 }
 
 impl ProtocolHarness {
@@ -38,7 +38,7 @@ impl ProtocolHarness {
     }
 
     fn with_file_capability(file_enabled: bool) -> Self {
-        let (output_tx, output) = mpsc::sync_channel(32);
+        let (output_tx, output) = crate::output::channel(32);
         let bridge = ClipboardBridge::new("clipboard-test".into(), output_tx, file_enabled);
         bridge.managed.lock().unwrap().access = ClipboardAccess::Active;
         let (sender, messages) = mpsc::channel();

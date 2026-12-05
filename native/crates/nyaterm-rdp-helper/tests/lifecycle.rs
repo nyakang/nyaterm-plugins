@@ -353,8 +353,21 @@ fn helper_handshake_disconnects_and_reaps_cleanly() {
             ..
         }
     ));
+    // Disconnect must release the reader without waiting for the parent to close stdin.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("helper waited for stdin EOF after disconnect");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(stdin);
-    assert!(child.wait().unwrap().success());
 }
 
 #[test]
