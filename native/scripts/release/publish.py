@@ -81,9 +81,9 @@ def publish(directory: Path, store, report=None):
         raise ValueError("no component packages")
     records = [(path, *release_record(path)) for path in packages]
     # Old clients deserialize a closed enum before checking host_version.
-    # Never insert X11 into their shared index.
-    for component, index_key in [(None, INDEX_KEY), ("x11", "native/v1/x11/index.json"), ("browser", "native/v1/browser/index.json")]:
-        selected = [item for item in records if (item[2].get("component") == component if component else item[2].get("component") not in {"x11", "browser"})]
+    # Keep newer component identities out of their shared index.
+    for component, index_key in [(None, INDEX_KEY), ("x11", "native/v1/x11/index.json"), ("browser", "native/v1/browser/index.json"), ("mtp", "native/v1/mtp/index.json")]:
+        selected = [item for item in records if (item[2].get("component") == component if component else item[2].get("component") not in {"x11", "browser", "mtp"})]
         if selected:
             _publish_records(selected, store, report, index_key)
 

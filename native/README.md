@@ -1,6 +1,6 @@
 # Official native components
 
-Independent Rust workspace for Android, Builtin RDP, VNC and SPICE. Each helper has
+Independent Rust workspace for Android, USB MTP, Browser, X11, Builtin RDP, VNC and SPICE. Each helper has
 its own SemVer in Cargo.toml. nyaterm-native-protocol owns bounded wire contracts;
 the application pins it by exact Git revision. No crate depends on the app checkout.
 Windows Native RDP remains in NyaTerm.
@@ -187,7 +187,7 @@ challenge before platform builds; it does not publish objects.
 4. Dispatch the same commit from main with `publish=true`. Approve protected
    environment jobs after reviewing the source and results. The workflow checks
    configuration, builds, signs and preserves the complete component matrix,
-   then publishes (eight packages for RDP/VNC, seven for Android/SPICE, two for
+   then publishes (eight packages for RDP/VNC, seven for Android/SPICE/MTP, two for
    Browser and one for X11).
 5. Download the publication summary artifact and run:
 

@@ -60,3 +60,13 @@ class PublicVerificationTests(unittest.TestCase):
                 self.fail("X11 must not read the legacy index")
         with mock.patch.object(verify_public, "download", side_effect=download), mock.patch.object(verify_public, "verify_signature"), mock.patch.object(verify_public, "inspect", return_value=(manifest, {"component.json": b"{}", "component.minisig": b"signed"})):
             self.assertEqual(verify_public.verify(["x11"], "1.0.0")["packages"], 1)
+
+    def test_mtp_never_uses_the_legacy_index(self):
+        seen = []
+        def download(url, path, limit):
+            seen.append(url)
+            path.write_text(json.dumps(dict(index=json.dumps(dict(schema_version=1, releases=[])), signature="signed")))
+        with mock.patch.object(verify_public, "download", side_effect=download), mock.patch.object(verify_public, "verify_signature"):
+            with self.assertRaisesRegex(ValueError, "incomplete public platform matrix"):
+                verify_public.verify(["mtp"], "1.0.0")
+        self.assertEqual(seen, [verify_public.INDEX.replace("/index.json", "/mtp/index.json")])

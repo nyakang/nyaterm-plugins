@@ -2519,6 +2519,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyaterm-mtp-helper"
+version = "1.0.0"
+dependencies = [
+ "cc",
+ "libc",
+ "nyaterm-native-protocol",
+ "pkg-config",
+ "windows",
+]
+
+[[package]]
 name = "nyaterm-native-protocol"
 version = "1.0.0"
 dependencies = [
