@@ -278,6 +278,10 @@ fn wait_for(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         for event in helper.drain_events() {
+            // Policy probes can explicitly expect a rejected action.
+            if predicate(&event) {
+                return true;
+            }
             match &event {
                 BrowserEvent::Fatal { code, message } => {
                     panic!("helper failed during the suspend probe: {code}: {message}");
@@ -291,9 +295,6 @@ fn wait_for(
                     ..
                 } => panic!("suspend probe navigation failed: {error:?}"),
                 _ => {}
-            }
-            if predicate(&event) {
-                return true;
             }
         }
         thread::sleep(Duration::from_millis(25));
