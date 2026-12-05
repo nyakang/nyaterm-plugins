@@ -5,14 +5,17 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
-use nyaterm_remote_desktop::spice::display::SPICE_FRAMEBUFFER_LIMITS;
+use nyaterm_remote_desktop::spice::display::{
+    SPICE_FRAMEBUFFER_LIMITS, SpiceDisplayId, SpiceMonitor,
+};
 use nyaterm_remote_desktop::spice::ipc::{
     decode_control, decode_frame, encode_control, encode_frame,
 };
-use nyaterm_remote_desktop::spice::protocol::SpiceControl;
+use nyaterm_remote_desktop::spice::protocol::{SpiceControl, SpicePresentationTarget};
 use nyaterm_remote_desktop::{
     DirtyRect, Framebuffer, Packet, PacketType, read_packet, write_packet, write_packet_into,
 };
+use nyaterm_spice_helper::frame::selection::{Selection, crop};
 use nyaterm_spice_helper::frame::{DamageTracker, FRAME_CHUNK_BYTES, SurfaceFormat, SurfaceLayout};
 use serde_json::json;
 
@@ -116,11 +119,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.get(1).is_some_and(|arg| arg == "--consumer") {
         return consume(args[2].parse()?, args[3].parse()?, args[4].parse()?);
     }
-    for (name, width, height, displays, sparse) in [
-        ("1080p_full", 1920, 1080, 1, false),
-        ("4k_full", 3840, 2160, 1, false),
-        ("4k_sparse", 3840, 2160, 1, true),
-        ("dual_4k_full", 3840, 2160, 2, false),
+    for (name, width, height, displays, sparse, selective) in [
+        ("1080p_full", 1920, 1080, 1, false, false),
+        ("4k_full", 3840, 2160, 1, false, false),
+        ("4k_sparse", 3840, 2160, 1, true, false),
+        ("dual_4k_full", 3840, 2160, 2, false, false),
+        ("dual_4k_selective", 3840, 2160, 2, false, true),
     ] {
         let layout = SurfaceLayout {
             width,
@@ -131,6 +135,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut pixels = vec![0x42; layout.source_bytes()?];
         let mut consumer = Consumer::spawn(width, height, displays)?;
         consumer.acknowledge(0)?;
+        let target = SpicePresentationTarget {
+            monitor: SpiceMonitor {
+                id: SpiceDisplayId {
+                    channel: 1,
+                    monitor: 0,
+                },
+                surface: 0,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            epoch: 1,
+        };
+        let mut selection = Selection::default();
+        if selective {
+            selection.select(1, Some(target.clone()));
+        }
         let mut elapsed = Vec::new();
         let mut conversion = Vec::new();
         let mut bytes = 0usize;
@@ -140,6 +162,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut conversion_seconds = 0.0;
             let mut frame_bytes = 0;
             for channel in 0..displays {
+                if selective {
+                    if channel as u32 != target.monitor.id.channel {
+                        continue;
+                    }
+                    if selection.needs_damage() {
+                        selection.damage(crop(&target))?;
+                    }
+                    while let Some((ticket, rect)) = selection.prepare(FRAME_CHUNK_BYTES)? {
+                        let conversion_start = Instant::now();
+                        let frame = layout.bitmap(&pixels, rect, 1)?;
+                        conversion_seconds += conversion_start.elapsed().as_secs_f64();
+                        let packet = encode_frame(channel as u32, frame)?;
+                        frame_bytes += packet.encoded_len()?;
+                        consumer.send(&packet)?;
+                        selection.queued(ticket);
+                    }
+                    continue;
+                }
                 let mut damage = DamageTracker::new(width, height)?;
                 if sparse {
                     damage.mark(DirtyRect {
@@ -175,6 +215,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "scenario": name, "scope": "CPU conversion + actual OS pipe + second-process framebuffer + acknowledgement; excludes native decode, network, audio, GPU",
                 "optimized_build": !cfg!(debug_assertions), "os": std::env::consts::OS,
                 "architecture": std::env::consts::ARCH, "iterations": elapsed.len(), "display_count": displays,
+                "transmitted_display_count": if selective { 1 } else { displays },
+                "serialized_bytes_per_iteration": bytes / elapsed.len(),
                 "width": width, "height": height, "mean_ms": seconds * 1000.0 / elapsed.len() as f64,
                 "p50_ms": elapsed[elapsed.len() / 2] * 1000.0, "p95_ms": elapsed[elapsed.len() * 95 / 100] * 1000.0,
                 "conversion_mean_ms": conversion.iter().sum::<f64>() * 1000.0 / conversion.len() as f64,

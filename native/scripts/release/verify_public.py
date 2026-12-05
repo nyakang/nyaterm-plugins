@@ -8,7 +8,7 @@ import tempfile
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from components import IDS, MAX_ARCHIVE, PLATFORMS, component_platforms, digest, inspect, verify_signature
+from components import IDS, MAX_ARCHIVE, component_platforms, digest, inspect, verify_signature
 
 INDEX = "https://downloads.nyaterm.app/native/v1/index.json"
 

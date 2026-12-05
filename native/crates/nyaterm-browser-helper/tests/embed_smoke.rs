@@ -26,13 +26,9 @@ use support::Helper as BrowserHelper;
 
 const PAGE_TITLE: &str = "NyaTerm Browser Probe";
 
-/// Serves the probe page a few times, then exits.
-///
-/// More than once because a reload after resume is a second request: a
-/// single-shot server would make the suspend/resume probe fail for a reason that
-/// has nothing to do with the helper. Loopback only, so a test never needs the
-/// network.
-fn serve_pages(_requests: usize) -> (String, support::Server) {
+/// Serves loopback requests until the server guard is dropped, including reloads
+/// and the runtime's optional favicon requests.
+fn serve_pages() -> (String, support::Server) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
     let address = listener.local_addr().expect("local address");
     listener.set_nonblocking(true).unwrap();
@@ -126,7 +122,7 @@ impl Observed {
 
 #[test]
 fn a_browser_helper_loads_a_page_and_reports_its_title() {
-    let (url, server) = serve_pages(4);
+    let (url, server) = serve_pages();
     let mut helper = spawn_helper("load");
     helper
         .send(BrowserCommand::Initialize {
@@ -181,34 +177,42 @@ fn a_browser_helper_loads_a_page_and_reports_its_title() {
 
 #[test]
 fn hiding_a_view_suspends_it_and_resuming_keeps_the_page() {
-    let (url, server) = serve_pages(4);
+    let (url, server) = serve_pages();
     let mut helper = spawn_helper("suspend");
     helper
         .send(BrowserCommand::Initialize {
             protocol: PROTOCOL_VERSION,
             origin_url: url.clone(),
-            url,
+            url: url.clone(),
             rect: PhysicalRect::new(0, 0, 800, 600),
             scale_milli: 1000,
         })
         .expect("send Initialize");
 
     let deadline = Instant::now() + Duration::from_secs(45);
-    let mut ready = false;
-    let mut loaded = false;
-    while Instant::now() < deadline && !(ready && loaded) {
+    // Ready announces the controller before the initial Navigate call. Suspending
+    // at that point races the first navigation and can leave Reload targeting
+    // about:blank, which the helper's HTTP-only policy correctly refuses.
+    let mut observed = Observed::default();
+    while Instant::now() < deadline {
         for event in helper.drain_events() {
-            if matches!(event, BrowserEvent::Ready { .. }) {
-                ready = true;
-            }
-            loaded |= matches!(event, BrowserEvent::LoadingFinished { success: true, .. });
-            if let BrowserEvent::Fatal { code, message } = event {
-                panic!("the helper failed before the suspend probe: {code}: {message}");
-            }
+            observed.absorb(event);
+        }
+        if observed.fatal.is_some() || (observed.settled() && observed.title_matches()) {
+            break;
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(ready && loaded, "the initial page never loaded");
+    assert!(
+        observed.fatal.is_none(),
+        "helper failed: {:?}",
+        observed.fatal
+    );
+    assert!(observed.ready.is_some(), "the helper never became ready");
+    let (loaded_url, success, error) = observed.loaded.expect("initial page navigation completed");
+    assert_eq!(loaded_url, url);
+    assert!(success, "initial navigation failed: {error:?}");
+    assert_eq!(observed.title.as_deref(), Some(PAGE_TITLE));
 
     helper
         .send(BrowserCommand::SetVisible { visible: false })
@@ -235,14 +239,31 @@ fn hiding_a_view_suspends_it_and_resuming_keeps_the_page() {
             .send(BrowserCommand::SetVisible { visible: true })
             .unwrap();
     }
-    // The page survives a suspend/resume cycle: a reload here would lose the
-    // user's session, which is the whole reason suspend exists next to close.
+    // Search executes JavaScript in the retained document, so it proves the
+    // resumed page is usable before an explicit reload could hide a failure.
+    helper
+        .send(BrowserCommand::Find {
+            query: "browser helper probe".into(),
+            forward: true,
+            match_case: true,
+        })
+        .expect("search the retained page");
+    assert!(
+        wait_for(&mut helper, Duration::from_secs(10), |event| {
+            matches!(event, BrowserEvent::FindResult { found: true })
+        }),
+        "the resumed document must remain usable without reloading"
+    );
+
+    // An explicit reload must also navigate successfully after resume.
     helper
         .send(BrowserCommand::Reload)
         .expect("reload after resume");
-    let reloaded = wait_for(&mut helper, Duration::from_secs(20), |event| {
-        matches!(event, BrowserEvent::LoadingFinished { success: true, .. })
-    });
+    let reloaded = wait_for(
+        &mut helper,
+        Duration::from_secs(20),
+        |event| matches!(event, BrowserEvent::LoadingFinished { url: loaded_url, success: true, .. } if loaded_url == &url),
+    );
     assert!(reloaded, "the page must still load after being resumed");
 
     helper.shutdown();
@@ -257,6 +278,20 @@ fn wait_for(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         for event in helper.drain_events() {
+            match &event {
+                BrowserEvent::Fatal { code, message } => {
+                    panic!("helper failed during the suspend probe: {code}: {message}");
+                }
+                BrowserEvent::ActionBlocked { action } => {
+                    panic!("suspend probe action was blocked: {action}");
+                }
+                BrowserEvent::LoadingFinished {
+                    success: false,
+                    error,
+                    ..
+                } => panic!("suspend probe navigation failed: {error:?}"),
+                _ => {}
+            }
             if predicate(&event) {
                 return true;
             }

@@ -222,3 +222,62 @@ fn too_small_output_budget_keeps_pending_damage() {
     assert_eq!(tracker.take_chunk(399), Err(SurfaceError::ChunkBudget));
     assert!(!tracker.is_empty());
 }
+
+#[test]
+fn inactive_monitor_damage_never_promotes_to_a_selected_crop_refresh() {
+    let mut tracker = DamageTracker::new(256, 128).unwrap();
+    let crop = DirtyRect {
+        x: 128,
+        y: 0,
+        width: 128,
+        height: 128,
+    };
+    for x in 0..33 {
+        tracker
+            .mark_selected(
+                DirtyRect {
+                    x: x * 3,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                Some(crop),
+            )
+            .unwrap();
+    }
+    assert!(tracker.is_empty());
+    tracker
+        .mark_selected(
+            DirtyRect {
+                x: 120,
+                y: 4,
+                width: 16,
+                height: 2,
+            },
+            Some(crop),
+        )
+        .unwrap();
+    assert_eq!(
+        tracker.take_region(crop),
+        Some(DirtyRect {
+            x: 128,
+            y: 4,
+            width: 8,
+            height: 2,
+        })
+    );
+    for selected in [None, Some(crop)] {
+        assert_eq!(
+            tracker.mark_selected(
+                DirtyRect {
+                    x: 255,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                },
+                selected,
+            ),
+            Err(SurfaceError::Rectangle)
+        );
+    }
+}

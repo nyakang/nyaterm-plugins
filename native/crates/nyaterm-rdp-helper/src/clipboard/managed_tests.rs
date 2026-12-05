@@ -14,9 +14,9 @@ use std::sync::{Arc, mpsc};
 fn bridge() -> (
     Arc<ClipboardBridge>,
     mpsc::Receiver<ClipboardMessage>,
-    mpsc::Receiver<Outbound>,
+    crate::output::OutputReceiver,
 ) {
-    let (tx, rx) = mpsc::sync_channel(32);
+    let (tx, rx) = crate::output::channel(32);
     let bridge = ClipboardBridge::new("test".into(), tx, true);
     let (tx, messages) = mpsc::channel();
     bridge.state.lock().unwrap().input = Some(ClipboardInput::Test(tx));

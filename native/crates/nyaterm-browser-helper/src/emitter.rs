@@ -42,6 +42,7 @@ impl Emitter {
     }
 
     /// Whether the application side of the channel is gone.
+    #[cfg(any(windows, test))]
     pub fn failed(&self) -> bool {
         let state = self
             .inner

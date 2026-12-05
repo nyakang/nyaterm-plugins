@@ -10,7 +10,7 @@
 //! away from would otherwise keep a core busy.
 
 use nyaterm_native_protocol::browser::policy::{CertificatePolicy, Origin, diagnostic_origin};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -35,6 +35,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ME
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
 use crate::emitter::Emitter;
+use crate::suspension::platform::Suspension;
 
 /// Page zoom bounds. Beyond these a management UI is either unreadable or a
 /// single button fills the window; both are user mistakes worth refusing.
@@ -90,8 +91,7 @@ pub struct View {
     scale_milli: u32,
     bounds: PhysicalRect,
     visible: bool,
-    suspension: Rc<Cell<Option<bool>>>,
-    emit: Emitter,
+    suspension: Suspension,
     tls_ports: Rc<RefCell<crate::certificate::TlsPortPolicy>>,
     /// Read by the authentication handler on every challenge, so it can change
     /// while the page is open.
@@ -131,6 +131,7 @@ impl View {
         let webview = unsafe { controller.CoreWebView2() }
             .map_err(|error| format!("WebView2 did not expose a browser: {error}"))?;
 
+        let suspension = Suspension::new(&webview, emit.clone());
         let mut view = Self {
             controller,
             webview,
@@ -138,8 +139,7 @@ impl View {
             scale_milli,
             bounds,
             visible: true,
-            suspension: Rc::new(Cell::new(Some(false))),
-            emit: emit.clone(),
+            suspension,
             tls_ports: Rc::new(RefCell::new(crate::certificate::TlsPortPolicy::default())),
             credentials: Arc::new(Mutex::new(Credentials::default())),
             auth_attempts: Arc::new(Mutex::new(0)),
@@ -334,47 +334,15 @@ impl View {
 
     /// Releases or rebuilds rendering resources without tearing the page down.
     pub fn set_suspended(&mut self, suspended: bool) {
-        if self.suspension.get() == Some(suspended) {
-            return;
-        }
-        self.suspension.set(Some(suspended));
-        let Ok(webview3) = self.webview.cast::<ICoreWebView2_3>() else {
-            self.emit.send(BrowserEvent::Suspended { suspended: false });
-            return;
-        };
-        if suspended {
-            let desired = self.suspension.clone();
-            let resume = webview3.clone();
-            let emit = self.emit.clone();
-            let completed = TrySuspendCompletedHandler::create(Box::new(move |result, success| {
-                match desired.get() {
-                    None => {} // The controller has already closed.
-                    Some(false) => {
-                        // A show command can overtake asynchronous TrySuspend.
-                        // Resume again after completion so a visible page never
-                        // remains suspended by an older hide request.
-                        unsafe {
-                            resume.Resume()?;
-                        }
-                        emit.send(BrowserEvent::Suspended { suspended: false });
-                    }
-                    Some(true) => emit.send(BrowserEvent::Suspended {
-                        suspended: result.is_ok() && success,
-                    }),
-                }
-                Ok(())
-            }));
-            if unsafe { webview3.TrySuspend(&completed) }.is_err() {
-                self.emit.send(BrowserEvent::Suspended { suspended: false });
-            }
-        } else if unsafe { webview3.Resume() }.is_ok() {
-            self.emit.send(BrowserEvent::Suspended { suspended: false });
-        } else {
-            self.emit.send(BrowserEvent::Fatal {
-                code: "resume".into(),
-                message: "Cannot resume browser rendering".into(),
-            });
-        }
+        self.suspension.desire(suspended && !self.visible);
+    }
+
+    pub fn drive_suspension(&mut self) {
+        self.suspension.drive();
+    }
+
+    pub fn suspension_deadline(&self) -> Option<std::time::Instant> {
+        self.suspension.deadline()
     }
 
     pub fn navigate(&self, url: &str) -> Result<(), String> {
@@ -479,7 +447,7 @@ impl View {
     /// runs, which is the whole reason a tab that "closed" can still show up in
     /// the task manager.
     pub fn close(&mut self) {
-        self.suspension.set(None);
+        self.suspension.close();
         unsafe {
             let _ = self.controller.Close();
         }
@@ -838,7 +806,9 @@ impl View {
 
         let mut token = 0;
         let finished_emit = emit.clone();
+        let suspension_activity = self.suspension.activity_handle();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+            suspension_activity.signal();
             let url = sender.as_ref().and_then(page_source).unwrap_or_default();
             let mut navigation = 0;
             let (success, error) = match args {

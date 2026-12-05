@@ -27,6 +27,8 @@ PLATFORMS = {
     ("x86_64-unknown-linux-gnu", "glibc-2.35"),
     ("aarch64-unknown-linux-gnu", "glibc-2.35"),
     ("x86_64-unknown-linux-gnu", "glibc-2.31"),
+    ("x86_64-unknown-linux-musl", "musl"),
+    ("aarch64-unknown-linux-musl", "musl"),
 }
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_PAYLOAD = 1024 * 1024 * 1024
@@ -35,9 +37,16 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?
 
 
 def component_platforms(component):
+    # This is the required publication matrix, not every architecture the
+    # manifest format can describe. Keep it aligned with native-components.yml.
     if component == "browser":
         return {(target, runtime) for target, runtime in PLATFORMS if "windows" in target}
-    return {("x86_64-pc-windows-msvc", "windows-msvc")} if component == "x11" else PLATFORMS
+    if component == "x11":
+        return {("x86_64-pc-windows-msvc", "windows-msvc")}
+    # SPICE bundles glibc libraries and Android bundles a glibc adb. The musl
+    # build currently produces only x86_64 RDP/VNC packages.
+    return {(target, runtime) for target, runtime in PLATFORMS
+            if runtime != "musl" or (component in {"rdp", "vnc"} and target == "x86_64-unknown-linux-musl")}
 
 
 def digest(data: bytes) -> str:
@@ -183,14 +192,25 @@ def verify_binaries(directory: Path, target: str, runtime: str) -> None:
         elif data[:4] == b"\x7fELF":
             if "linux" not in target or elf_machine(data) != (183 if arm else 62):
                 raise ValueError("component ELF architecture mismatch")
+            if runtime == "musl":
+                # static-pie musl helper: no PT_INTERP and no NEEDED entries.
+                out = subprocess.check_output(["readelf", "-lW", "--wide", str(path)], text=True)
+                if "Requesting program interpreter" in out:
+                    raise ValueError("musl component must be fully static (PT_INTERP present)")
+                dyn = subprocess.check_output(["readelf", "-dW", "--wide", str(path)], text=True)
+                if re.search(r"\(NEEDED\)", dyn):
+                    raise ValueError("musl component must not link shared libraries")
             output = subprocess.check_output(["readelf", "--version-info", "--wide", str(path)], text=True)
             needs = output.partition("Version needs section")[2]
             if "GLIBC_PRIVATE" in needs:
                 raise ValueError("component depends on private glibc ABI")
-            floor = tuple(map(int, runtime[len("glibc-"):].split(".")))
-            for value in re.findall(r"Name: GLIBC_([0-9.]+)", needs):
-                if tuple(map(int, value.split("."))) > floor:
-                    raise ValueError("component exceeds its declared glibc baseline")
+            if runtime.startswith("glibc-"):
+                floor = tuple(map(int, runtime[len("glibc-"):].split(".")))
+                for value in re.findall(r"Name: GLIBC_([0-9.]+)", needs):
+                    if tuple(map(int, value.split("."))) > floor:
+                        raise ValueError("component exceeds its declared glibc baseline")
+            elif "GLIBC_" in needs:
+                raise ValueError("musl component must not depend on glibc")
         elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
             if "apple" not in target or macho_cpu_type(data) != (0x100000C if arm else 0x1000007):
                 raise ValueError("component Mach-O architecture mismatch")

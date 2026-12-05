@@ -12,6 +12,8 @@ mod certificate;
 mod emitter;
 #[cfg(windows)]
 mod host;
+#[cfg(any(windows, test))]
+mod suspension;
 #[cfg(windows)]
 mod view;
 #[cfg(windows)]
