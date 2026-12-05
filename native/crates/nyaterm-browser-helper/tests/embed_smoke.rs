@@ -230,6 +230,15 @@ fn hiding_a_view_suspends_it_and_resuming_keeps_the_page() {
     });
     assert!(resumed, "showing a view must resume it");
 
+    // Exercise show overtaking the asynchronous suspension callback as well.
+    for _ in 0..4 {
+        helper
+            .send(BrowserCommand::SetVisible { visible: false })
+            .unwrap();
+        helper
+            .send(BrowserCommand::SetVisible { visible: true })
+            .unwrap();
+    }
     // Search executes JavaScript in the retained document, so it proves the
     // resumed page is usable before an explicit reload could hide a failure.
     helper
@@ -269,6 +278,10 @@ fn wait_for(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         for event in helper.drain_events() {
+            // Policy probes can explicitly expect a rejected action.
+            if predicate(&event) {
+                return true;
+            }
             match &event {
                 BrowserEvent::Fatal { code, message } => {
                     panic!("helper failed during the suspend probe: {code}: {message}");
@@ -283,11 +296,45 @@ fn wait_for(
                 } => panic!("suspend probe navigation failed: {error:?}"),
                 _ => {}
             }
-            if predicate(&event) {
-                return true;
-            }
         }
         thread::sleep(Duration::from_millis(25));
     }
     false
+}
+
+#[test]
+fn tls_navigation_to_another_port_is_blocked_before_network_access() {
+    let (url, _server) = serve_pages();
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let mut helper = spawn_helper("tls-port");
+    helper
+        .send(BrowserCommand::Initialize {
+            protocol: PROTOCOL_VERSION,
+            origin_url: "https://127.0.0.1/".into(),
+            url,
+            rect: PhysicalRect::new(0, 0, 800, 600),
+            scale_milli: 1000,
+        })
+        .unwrap();
+    assert!(wait_for(
+        &mut helper,
+        Duration::from_secs(45),
+        |event| matches!(event, BrowserEvent::LoadingFinished { success: true, .. })
+    ));
+    helper
+        .send(BrowserCommand::Navigate {
+            url: format!("https://{}/", target.local_addr().unwrap()),
+        })
+        .unwrap();
+    assert!(wait_for(
+        &mut helper,
+        Duration::from_secs(10),
+        |event| matches!(event, BrowserEvent::ActionBlocked { action } if action.contains("TLS port"))
+    ));
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    helper.shutdown();
 }

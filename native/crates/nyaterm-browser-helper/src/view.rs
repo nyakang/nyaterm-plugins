@@ -10,7 +10,9 @@
 //! away from would otherwise keep a core busy.
 
 use nyaterm_native_protocol::browser::policy::{CertificatePolicy, Origin, diagnostic_origin};
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use nyaterm_native_protocol::browser::{BrowserEvent, PhysicalRect};
@@ -25,6 +27,7 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -38,6 +41,8 @@ use crate::suspension::platform::Suspension;
 /// single button fills the window; both are user mistakes worth refusing.
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 5.0;
+
+const TLS_PORT_BLOCKED: &str = "another TLS port on this host; open a separate connection";
 
 /// How many times one URL may be answered with the stored credentials before
 /// the challenge is cancelled.
@@ -89,6 +94,7 @@ pub struct View {
     bounds: PhysicalRect,
     visible: bool,
     suspension: Suspension,
+    tls_ports: Rc<RefCell<crate::certificate::TlsPortPolicy>>,
     /// Read by the authentication handler on every challenge, so it can change
     /// while the page is open.
     credentials: Arc<Mutex<Credentials>>,
@@ -136,6 +142,7 @@ impl View {
             bounds,
             visible: true,
             suspension,
+            tls_ports: Rc::new(RefCell::new(crate::certificate::TlsPortPolicy::default())),
             credentials: Arc::new(Mutex::new(Credentials::default())),
             auth_attempts: Arc::new(Mutex::new(0)),
             origin: Origin::parse(origin_url).ok_or("unsupported browser origin")?,
@@ -151,6 +158,8 @@ impl View {
         if !devtools {
             view.restrict_settings();
         }
+        view.tls_ports.borrow_mut().admit(origin_url);
+        view.attach_tls_port_policy(&environment, emit.clone())?;
         view.attach_policy(emit.clone())?;
         view.attach_events(emit.clone())?;
         view.attach_authentication(emit.clone())?;
@@ -341,6 +350,11 @@ impl View {
     pub fn navigate(&self, url: &str) -> Result<(), String> {
         if Origin::parse(url).is_none() {
             return Err("Only HTTP and HTTPS navigation is supported".into());
+        }
+        // WebView2 can preconnect before NavigationStarting. Reject host-issued
+        // navigation before handing the URL to the engine as well as in callbacks.
+        if !self.tls_ports.borrow_mut().admit(url) {
+            return Err(TLS_PORT_BLOCKED.into());
         }
         unsafe { self.webview.Navigate(&HSTRING::from(url)) }
             .map_err(|error| format!("cannot navigate to {}: {error}", diagnostic_origin(url)))
@@ -546,10 +560,14 @@ impl View {
         let mut token = 0;
         let handler =
             ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
-                use sha2::{Digest, Sha256};
                 let Some(args) = args else {
                     return Ok(());
                 };
+                // Fail closed even if retrieving or decoding the presented
+                // certificate fails before we can display its fingerprint.
+                unsafe {
+                    args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+                }
                 let mut uri = PWSTR::null();
                 unsafe {
                     args.RequestUri(&mut uri)?;
@@ -563,10 +581,9 @@ impl View {
                 unsafe {
                     certificate.ToPemEncoding(&mut pem)?;
                 }
-                let fingerprint = Sha256::digest(take_pwstr(pem).as_bytes())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
+                let Some(fingerprint) = crate::certificate::fingerprint(&take_pwstr(pem)) else {
+                    return Ok(());
+                };
                 let mut policy = policy.lock().unwrap_or_else(|e| e.into_inner());
                 if (legacy_allow && origin.allows(&target))
                     || policy.allows(target_origin.as_str(), &fingerprint)
@@ -588,6 +605,58 @@ impl View {
             }));
         unsafe { webview.add_ServerCertificateErrorDetected(&handler, &mut token) }
             .map_err(|_| "Cannot install browser certificate policy".into())
+    }
+
+    fn attach_tls_port_policy(
+        &self,
+        environment: &ICoreWebView2Environment,
+        emit: Emitter,
+    ) -> Result<(), String> {
+        let install = || -> windows::core::Result<()> {
+            let policy = self.tls_ports.clone();
+            let environment = environment.clone();
+            let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let request = unsafe { args.Request()? };
+                let mut uri = PWSTR::null();
+                unsafe {
+                    request.Uri(&mut uri)?;
+                }
+                if !policy.borrow_mut().admit(&take_pwstr(uri)) {
+                    let response = unsafe {
+                        environment.CreateWebResourceResponse(
+                            None::<&windows::Win32::System::Com::IStream>,
+                            403,
+                            windows::core::w!("Forbidden"),
+                            windows::core::w!("Content-Length: 0"),
+                        )?
+                    };
+                    unsafe {
+                        args.SetResponse(&response)?;
+                    }
+                    emit.send(BrowserEvent::ActionBlocked {
+                        action: TLS_PORT_BLOCKED.into(),
+                    });
+                }
+                Ok(())
+            }));
+            let mut token = 0;
+            unsafe {
+                self.webview
+                    .add_WebResourceRequested(&handler, &mut token)?;
+                self.webview
+                    .cast::<ICoreWebView2_22>()?
+                    .AddWebResourceRequestedFilterWithRequestSourceKinds(
+                        windows::core::w!("*"),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                    )?;
+            }
+            Ok(())
+        };
+        install().map_err(|_| "Update WebView2 to enforce certificate port isolation".into())
     }
 
     fn attach_policy(&self, emit: Emitter) -> Result<(), String> {
@@ -699,6 +768,7 @@ impl View {
         // stop an answer loop inside one page load, not to lock a user out of a
         // page they navigate back to.
         let starting_attempts = Arc::clone(&self.auth_attempts);
+        let tls_ports = self.tls_ports.clone();
         let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else {
                 return Ok(());
@@ -723,6 +793,15 @@ impl View {
                 }
                 starting_emit.send(BrowserEvent::ActionBlocked {
                     action: "non-HTTP navigation".into(),
+                });
+                return Ok(());
+            }
+            if !tls_ports.borrow_mut().admit(&url) {
+                unsafe {
+                    args.SetCancel(true)?;
+                }
+                starting_emit.send(BrowserEvent::ActionBlocked {
+                    action: TLS_PORT_BLOCKED.into(),
                 });
                 return Ok(());
             }

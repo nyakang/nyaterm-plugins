@@ -7,6 +7,8 @@
 //! failure can therefore exit even while the parent keeps its command pipe open.
 
 mod args;
+#[cfg(any(windows, test))]
+mod certificate;
 mod emitter;
 #[cfg(windows)]
 mod host;

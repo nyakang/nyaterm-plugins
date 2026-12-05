@@ -8,8 +8,11 @@ the legacy component catalog must never contain a Browser entry.
 Saved HTTP Basic/Digest credentials are bound to the initial normalized origin,
 including scheme and effective port. Navigations cannot extend that authorization.
 Temporary certificate exceptions require a certificate presented by this helper
-session and match its origin and SHA-256 PEM fingerprint. The legacy allow-invalid
-setting only applies to the initial origin. Downloads, new windows, page permissions
+session and match its origin and SHA-256 DER fingerprint. The legacy allow-invalid
+setting only applies to the initial origin. Because WebView2 caches exceptions by
+hostname without a port, each TLS hostname is restricted to its first port within
+a helper (including resource/worker requests). Use a separate connection for a
+different TLS port. HTTP redirects remain unrestricted by this TLS-only policy. Downloads, new windows, page permissions
 and launches of external URI handlers are denied explicitly. No page URLs or search
 text may be forwarded into application logs.
 
