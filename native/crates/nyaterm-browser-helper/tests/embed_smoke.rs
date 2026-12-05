@@ -303,7 +303,7 @@ fn wait_for(
 
 #[test]
 fn tls_navigation_to_another_port_is_blocked_before_network_access() {
-    let (url, _server) = serve_pages(1);
+    let (url, _server) = serve_pages();
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     target.set_nonblocking(true).unwrap();
     let mut helper = spawn_helper("tls-port");
@@ -319,7 +319,7 @@ fn tls_navigation_to_another_port_is_blocked_before_network_access() {
     assert!(wait_for(
         &mut helper,
         Duration::from_secs(45),
-        |event| matches!(event, BrowserEvent::Ready { .. })
+        |event| matches!(event, BrowserEvent::LoadingFinished { success: true, .. })
     ));
     helper
         .send(BrowserCommand::Navigate {
