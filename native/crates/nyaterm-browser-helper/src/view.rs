@@ -42,6 +42,8 @@ use crate::suspension::platform::Suspension;
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 5.0;
 
+const TLS_PORT_BLOCKED: &str = "another TLS port on this host; open a separate connection";
+
 /// How many times one URL may be answered with the stored credentials before
 /// the challenge is cancelled.
 ///
@@ -349,6 +351,11 @@ impl View {
         if Origin::parse(url).is_none() {
             return Err("Only HTTP and HTTPS navigation is supported".into());
         }
+        // WebView2 can preconnect before NavigationStarting. Reject host-issued
+        // navigation before handing the URL to the engine as well as in callbacks.
+        if !self.tls_ports.borrow_mut().admit(url) {
+            return Err(TLS_PORT_BLOCKED.into());
+        }
         unsafe { self.webview.Navigate(&HSTRING::from(url)) }
             .map_err(|error| format!("cannot navigate to {}: {error}", diagnostic_origin(url)))
     }
@@ -630,7 +637,7 @@ impl View {
                         args.SetResponse(&response)?;
                     }
                     emit.send(BrowserEvent::ActionBlocked {
-                        action: "another TLS port on this host; open a separate connection".into(),
+                        action: TLS_PORT_BLOCKED.into(),
                     });
                 }
                 Ok(())
@@ -794,7 +801,7 @@ impl View {
                     args.SetCancel(true)?;
                 }
                 starting_emit.send(BrowserEvent::ActionBlocked {
-                    action: "another TLS port on this host; open a separate connection".into(),
+                    action: TLS_PORT_BLOCKED.into(),
                 });
                 return Ok(());
             }
