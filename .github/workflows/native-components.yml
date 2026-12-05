@@ -196,7 +196,7 @@ jobs:
       host_version: ${{ inputs.host_version }}
 
   sign:
-    if: ${{ !cancelled() && inputs.publish && github.ref == 'refs/heads/main' && ((inputs.component == 'browser' && needs.browser.result == 'success') || (inputs.component == 'x11' && needs.x11.result == 'success') || ((inputs.component == 'vnc' || inputs.component == 'rdp') && needs.build.result == 'success' && needs.focal.result == 'success' && needs.musl.result == 'success') || ((inputs.component == 'spice' || inputs.component == 'android') && needs.build.result == 'success' && needs.focal.result == 'success')) }}
+    if: ${{ !cancelled() && inputs.publish && github.ref == 'refs/heads/main' && ((inputs.component == 'browser' && needs.browser.result == 'success') || (inputs.component == 'x11' && needs.x11.result == 'success') || ((inputs.component == 'vnc' || inputs.component == 'rdp') && needs.build.result == 'success' && needs.focal.result == 'success' && needs.musl.result == 'success') || ((inputs.component == 'spice' || inputs.component == 'android' || inputs.component == 'mtp') && needs.build.result == 'success' && needs.focal.result == 'success')) }}
     needs: [build, focal, musl, x11, browser]
     runs-on: ubuntu-24.04
     environment: native-signing
