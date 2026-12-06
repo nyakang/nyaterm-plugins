@@ -24,8 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::args::Args;
+use crate::credentials::Credentials;
 use crate::emitter::Emitter;
-use crate::view::{Credentials, View, ViewOptions};
+use crate::view::{View, ViewOptions};
 use crate::window::Container;
 
 /// Liveness timer. The supervisor kills a helper whose last event is older than

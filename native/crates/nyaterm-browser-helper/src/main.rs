@@ -7,11 +7,17 @@
 //! failure can therefore exit even while the parent keeps its command pipe open.
 
 mod args;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
+mod accelerator;
+#[cfg(any(windows, target_os = "linux", test))]
 mod certificate;
+#[cfg(any(windows, target_os = "linux", test))]
+mod credentials;
 mod emitter;
 #[cfg(windows)]
 mod host;
+#[cfg(target_os = "linux")]
+mod linux_host;
 #[cfg(any(windows, test))]
 mod suspension;
 #[cfg(windows)]
@@ -42,7 +48,12 @@ fn run(args: args::Args) -> i32 {
     host::run(args)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn run(args: args::Args) -> i32 {
+    linux_host::run(args)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run(_args: args::Args) -> i32 {
     // The policy layer already degrades `embedded` to the system browser on
     // these platforms; this exists so the workspace still builds and so a
