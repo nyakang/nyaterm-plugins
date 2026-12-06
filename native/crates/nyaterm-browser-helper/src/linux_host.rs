@@ -35,7 +35,7 @@ use x11rb::CURRENT_TIME;
 
 use nyaterm_native_protocol::browser::error;
 use nyaterm_native_protocol::browser::policy::{
-    diagnostic_origin, proxy_endpoint, CertificatePolicy, Origin,
+    diagnostic_origin, webkit_proxy_uri, CertificatePolicy, Origin,
 };
 use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, FrameError, PhysicalRect, PROTOCOL_VERSION,
@@ -843,7 +843,9 @@ fn create_context(args: &Args) -> Result<WebContext, String> {
         )
         .build();
     if let Some(proxy) = args.proxy.as_deref() {
-        let endpoint = proxy_endpoint(proxy).ok_or("Invalid browser proxy endpoint")?;
+        // WebKitGTK needs the `socks://` spelling; the desktop sends the
+        // Chromium-compatible `socks5://` endpoint to every helper.
+        let endpoint = webkit_proxy_uri(proxy).ok_or("Invalid browser proxy endpoint")?;
         // Context-level: every page in this helper uses the tunnel, which is
         // exactly what a per-connection proxy needs.
         let mut settings = NetworkProxySettings::new(Some(&endpoint), &[]);
