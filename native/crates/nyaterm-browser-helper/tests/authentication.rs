@@ -1,4 +1,4 @@
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 mod support;
 use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, PROTOCOL_VERSION, PhysicalRect,
@@ -115,4 +115,49 @@ fn redirect_to_a_different_port_never_receives_the_saved_password() {
     assert!(visited.load(Ordering::Acquire));
     assert!(finished);
     assert!(!leaked.load(Ordering::Acquire));
+}
+
+#[test]
+fn rejected_password_has_a_bounded_retry_budget() {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, _server) = server({
+        let attempts = attempts.clone();
+        move |request| {
+            if request.to_ascii_lowercase().contains("authorization:") {
+                attempts.fetch_add(1, Ordering::SeqCst);
+            }
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"reject\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        }
+    });
+    let mut helper = support::Helper::spawn(
+        Path::new(env!("CARGO_BIN_EXE_nyaterm-browser-helper")),
+        "wrong-password",
+    );
+    helper
+        .send(BrowserCommand::SetCredentials {
+            username: "admin".into(),
+            password: "wrong".into(),
+        })
+        .unwrap();
+    helper
+        .send(BrowserCommand::Initialize {
+            protocol: PROTOCOL_VERSION,
+            origin_url: url.clone(),
+            url,
+            rect: PhysicalRect::new(0, 0, 640, 480),
+            scale_milli: 1000,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut finished = false;
+    while Instant::now() < deadline && !finished {
+        finished = helper
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, BrowserEvent::LoadingFinished { .. }));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    helper.shutdown();
+    assert!(finished);
+    assert!((1..=2).contains(&attempts.load(Ordering::SeqCst)));
 }

@@ -6,9 +6,9 @@
 //! the main thread waits for the UI to finish and exits the process. A fatal UI
 //! failure can therefore exit even while the parent keeps its command pipe open.
 
-mod args;
 #[cfg(any(windows, target_os = "linux", test))]
 mod accelerator;
+mod args;
 #[cfg(any(windows, target_os = "linux", test))]
 mod certificate;
 #[cfg(any(windows, target_os = "linux", test))]
@@ -26,6 +26,23 @@ mod view;
 mod window;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--check-runtime")])
+    {
+        use glib::prelude::ObjectExt;
+        if gtk::init().is_err()
+            || !gdk::Display::default().is_some_and(|display| display.is::<gdkx11::X11Display>())
+        {
+            std::process::exit(3);
+        }
+        println!(
+            "nyaterm-browser-ipc={}",
+            nyaterm_native_protocol::browser::PROTOCOL_VERSION
+        );
+        return;
+    }
     std::panic::set_hook(Box::new(|_| {}));
     let code = match args::Args::parse(std::env::args_os().skip(1)) {
         Ok(args) => std::panic::catch_unwind(|| run(args)).unwrap_or_else(|_| {

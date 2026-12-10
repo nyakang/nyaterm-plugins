@@ -4,7 +4,7 @@
 //! The layout mirrors [`crate::host`]: a reader thread owns stdin and hands
 //! commands to a UI thread through a channel. GTK requires the process main
 //! thread and its own main loop, so the UI thread here *is* the main thread
-//! and the channel is a `glib::MainContext` channel — the main loop dispatches
+//! and the channel is a bounded asynchronous channel — the main loop dispatches
 //! commands between events, so an idle tab costs nothing.
 //!
 //! The webview is embedded by reparenting the GTK window's X11 window under
@@ -18,27 +18,29 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::thread;
 
-use glib::translate::ToGlibNone;
 use glib::ControlFlow;
+use glib::translate::ToGlibPtr;
 use gtk::prelude::*;
-use webkit2gtk::prelude::*;
 use webkit2gtk::{
     AuthenticationRequest, AuthenticationScheme, Credential, CredentialPersistence, FindOptions,
-    LoadEvent, NavigationPolicyDecision, NetworkProxyMode, NetworkProxySettings, PolicyDecisionType,
-    WebContext, WebView, WebProcessTerminationReason, WebsiteDataManager,
+    LoadEvent, NavigationPolicyDecision, NetworkProxyMode, NetworkProxySettings,
+    PolicyDecisionType, WebContext, WebProcessTerminationReason, WebView, WebsiteDataManager,
 };
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{
-    ConnectionExt as XProtoConnectionExt, ConfigureWindowAux, InputFocus,
+use webkit2gtk::{
+    AuthenticationRequestExt, DownloadExt, FindControllerExt, NavigationPolicyDecisionExt,
+    PermissionRequestExt, PolicyDecisionExt, SettingsExt, URIRequestExt, WebContextExt, WebViewExt,
+    WebsiteDataManagerExt,
 };
 use x11rb::CURRENT_TIME;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as XProtoConnectionExt, InputFocus,
+};
 
 use nyaterm_native_protocol::browser::error;
-use nyaterm_native_protocol::browser::policy::{
-    diagnostic_origin, webkit_proxy_uri, CertificatePolicy, Origin,
-};
+use nyaterm_native_protocol::browser::policy::{CertificatePolicy, Origin, webkit_proxy_uri};
 use nyaterm_native_protocol::browser::{
-    BrowserCommand, BrowserEvent, FrameError, PhysicalRect, PROTOCOL_VERSION,
+    BrowserCommand, BrowserEvent, FrameError, PROTOCOL_VERSION, PhysicalRect,
 };
 
 use crate::accelerator::application_accelerator;
@@ -94,10 +96,8 @@ pub fn run(args: Args) -> i32 {
         }
     };
 
-    // The reader owns stdin and must never touch GTK. The glib channel is
-    // safe to send on from any thread; the main loop drains it between
-    // events, which replaces the Windows host's `PostThreadMessage` wake-up.
-    let (sender, receiver) = glib::MainContext::channel::<BrowserCommand>();
+    // Bounded backpressure keeps a stalled UI from accumulating commands.
+    let (sender, receiver) = async_channel::bounded::<BrowserCommand>(64);
     if thread::Builder::new()
         .name("nyaterm-browser-stdin".into())
         .spawn(move || read_commands(sender))
@@ -111,40 +111,43 @@ pub fn run(args: Args) -> i32 {
     }
 
     let heartbeat_emit = emitter.clone();
-    glib::timeout_add_seconds_local(HEARTBEAT_SECONDS, move || {
+    let heartbeat = glib::timeout_add_seconds_local(HEARTBEAT_SECONDS, move || {
         heartbeat_emit.send(BrowserEvent::Heartbeat);
         // A closed stdout means nobody will read another event; keeping the
         // process alive would just leak a browser.
         if heartbeat_emit.failed() {
-            return ControlFlow::Break;
+            gtk::main_quit();
+            return ControlFlow::Continue;
         }
         ControlFlow::Continue
     });
 
-    receiver.attach(None, move |command| {
-        match session.apply(command) {
-            Outcome::Continue => {}
-            Outcome::Quit => {
-                session.close();
-                gtk::main_quit();
+    let commands = glib::MainContext::default().spawn_local(async move {
+        while let Ok(command) = receiver.recv().await {
+            if matches!(session.apply(command), Outcome::Quit) {
+                break;
             }
         }
-        ControlFlow::Continue
+        receiver.close();
+        session.close();
+        gtk::main_quit();
     });
 
     gtk::main();
+    commands.abort();
+    heartbeat.remove();
     0
 }
 
 /// Reads commands from the application until the channel closes.
-fn read_commands(sender: glib::Sender<BrowserCommand>) {
+fn read_commands(sender: async_channel::Sender<BrowserCommand>) {
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
     loop {
         match nyaterm_native_protocol::browser::read_frame::<_, BrowserCommand>(&mut reader) {
             Ok(command) => {
                 let quit = matches!(command, BrowserCommand::Shutdown);
-                if sender.send(command).is_err() {
+                if sender.send_blocking(command).is_err() {
                     break;
                 }
                 if quit {
@@ -159,7 +162,7 @@ fn read_commands(sender: glib::Sender<BrowserCommand>) {
     }
     // End of stream is the crash-safe shutdown path: the application died and
     // its pipe closed, so this process has no owner left.
-    let _ = sender.send(BrowserCommand::Shutdown);
+    let _ = sender.send_blocking(BrowserCommand::Shutdown);
 }
 
 /// The X11 side of the embedding: one connection, the reparented webview
@@ -209,9 +212,12 @@ struct Session {
     auth_attempts: Rc<Cell<u8>>,
     /// One session's temporary certificate decisions.
     policy: Rc<RefCell<CertificatePolicy>>,
+    tls_ports: Rc<RefCell<crate::certificate::TlsPortPolicy>>,
     /// The saved connection origin, set by `Initialize`.
     origin: Rc<RefCell<Option<Origin>>>,
     navigation: Rc<Cell<u64>>,
+    visible: bool,
+    bounds: PhysicalRect,
 }
 
 impl Session {
@@ -222,20 +228,18 @@ impl Session {
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_decorated(false);
         window.set_title(&args.label);
-        window.set_default_size(
-            FALLBACK_BOUNDS.width.max(1),
-            FALLBACK_BOUNDS.height.max(1),
-        );
+        window.set_default_size(FALLBACK_BOUNDS.width.max(1), FALLBACK_BOUNDS.height.max(1));
         // The GdkWindow has to exist before it can be reparented; realizing
         // without showing maps nothing, which is exactly what embedding needs.
         window.realize();
+        gdk::Display::default().ok_or("no GDK display")?.sync();
         let gdk_window = window
             .window()
             .ok_or_else(|| "the GTK window was not realized".to_string())?;
         let x11_window = gdk_window
             .downcast_ref::<gdkx11::X11Window>()
             .ok_or_else(|| "the GDK backend is not X11; embedded tabs need X11".to_string())?;
-        let xid = u32::try_from(x11_window.xid() as u64)
+        let xid = u32::try_from(x11_window.xid())
             .map_err(|_| "the GTK window id is out of range".to_string())?;
 
         let x11 = if args.parent == 0 {
@@ -252,6 +256,8 @@ impl Session {
             // reaches the window manager, so the page appears as part of the
             // application window instead of a dialog of its own.
             conn.reparent_window(xid, parent, 0, 0)
+                .map_err(|error| format!("cannot embed the webview window: {error}"))?
+                .check()
                 .map_err(|error| format!("cannot embed the webview window: {error}"))?;
             conn.flush()
                 .map_err(|error| format!("cannot embed the webview window: {error}"))?;
@@ -268,8 +274,11 @@ impl Session {
             credentials: Rc::new(RefCell::new(Credentials::default())),
             auth_attempts: Rc::new(Cell::new(0)),
             policy: Rc::new(RefCell::new(CertificatePolicy::default())),
+            tls_ports: Rc::new(RefCell::new(crate::certificate::TlsPortPolicy::default())),
             origin: Rc::new(RefCell::new(None)),
             navigation: Rc::new(Cell::new(0)),
+            visible: false,
+            bounds: FALLBACK_BOUNDS,
         })
     }
 
@@ -290,32 +299,22 @@ impl Session {
                 // session; the reload then fails the TLS handshake again, and
                 // the policy in the `load-failed-with-tls-errors` handler
                 // turns the remembered decision into a real exception.
-                let approved = self
-                    .policy
-                    .borrow_mut()
-                    .approve(origin, fingerprint);
+                let approved = self.policy.borrow_mut().approve(origin, fingerprint);
                 if approved {
-                    if let Some(web_view) = self.webview.as_ref() {
-                        web_view.reload();
-                    }
+                    self.emit.send(BrowserEvent::ActionBlocked { action: "WebKitGTK cannot scope certificate exceptions to an origin; install a trusted server certificate".into() });
                 }
                 Outcome::Continue
             }
             BrowserCommand::SetBounds { rect } => {
-                if let Some(x11) = self.x11.as_ref() {
-                    x11.place(rect);
-                }
+                self.place(rect);
                 self.emit.send(BrowserEvent::BoundsApplied {
                     rect: rect.sanitized(),
                 });
                 Outcome::Continue
             }
             BrowserCommand::SetVisible { visible } => {
-                if visible {
-                    self.window.show_all();
-                } else {
-                    self.window.hide();
-                }
+                self.visible = visible;
+                self.place(self.bounds);
                 Outcome::Continue
             }
             BrowserCommand::SetSuspended { .. } => {
@@ -372,10 +371,10 @@ impl Session {
                 Outcome::Continue
             }
             BrowserCommand::FindStop => {
-                if let Some(web_view) = self.webview.as_ref() {
-                    if let Some(controller) = web_view.find_controller() {
-                        controller.search_finish();
-                    }
+                if let Some(web_view) = self.webview.as_ref()
+                    && let Some(controller) = web_view.find_controller()
+                {
+                    controller.search_finish();
                 }
                 Outcome::Continue
             }
@@ -396,6 +395,23 @@ impl Session {
         }
     }
 
+    fn place(&mut self, rect: PhysicalRect) {
+        self.bounds = rect.sanitized();
+        let scale = self.window.scale_factor().max(1);
+        self.window.resize(
+            (self.bounds.width / scale).max(1),
+            (self.bounds.height / scale).max(1),
+        );
+        if self.visible && self.bounds.width > 0 && self.bounds.height > 0 {
+            self.window.show();
+        } else {
+            self.window.hide();
+        }
+        if let Some(x11) = self.x11.as_ref() {
+            x11.place(self.bounds);
+        }
+    }
+
     fn initialize(
         &mut self,
         protocol: u32,
@@ -412,36 +428,24 @@ impl Session {
                 ),
             );
         }
-        // A second Initialize is a re-open in the same helper: reuse the view
-        // rather than stacking a second webview over the first.
-        if let Some(web_view) = self.webview.as_ref() {
-            if let Some(x11) = self.x11.as_ref() {
-                x11.place(rect);
-            }
-            self.window.show_all();
-            return self.report_navigation(&url);
+        if self.webview.is_some() {
+            return self.fail("protocol", "duplicate initialization".into());
         }
         let origin = match Origin::parse(&origin_url) {
             Some(origin) => origin,
             None => return self.fail("webview_init", "unsupported browser origin".into()),
         };
+        self.tls_ports.borrow_mut().admit(&origin_url);
         *self.origin.borrow_mut() = Some(origin);
 
-        let web_view = WebView::builder()
-            .web_context(&self.context)
-            .build();
+        let web_view = WebView::builder().web_context(&*self.context).build();
         // The application owns every settings decision a host can make.
-        if let Some(settings) = web_view.settings() {
+        if let Some(settings) = WebViewExt::settings(&web_view) {
             settings.set_enable_developer_extras(self.args.devtools);
         }
         self.window.add(&web_view);
-        // GTK sizes the window from the default when it is mapped; the exact
-        // rectangle comes straight after, in parent coordinates.
-        self.window.set_default_size(rect.width.max(1), rect.height.max(1));
-        self.window.show_all();
-        if let Some(x11) = self.x11.as_ref() {
-            x11.place(rect);
-        }
+        web_view.show();
+        self.place(rect);
         self.attach_events(&web_view);
         self.attach_navigation(&web_view);
         self.attach_authentication(&web_view);
@@ -463,12 +467,15 @@ impl Session {
 
     /// Navigation lifecycle events.
     fn attach_events(&self, web_view: &WebView) {
+        let failed = Rc::new(Cell::new(false));
+        let load_failed = failed.clone();
         let started_emit = self.emit.clone();
         let started_attempts = self.auth_attempts.clone();
         let started_counter = self.navigation.clone();
         web_view.connect_load_changed(move |web_view, event| {
             match event {
                 LoadEvent::Started => {
+                    failed.set(false);
                     // A navigation starts a new attempt budget: the counter
                     // only exists to stop an answer loop inside one page
                     // load, not to lock a user out of a page they navigate
@@ -481,7 +488,7 @@ impl Session {
                         navigation: started_counter.get(),
                     });
                 }
-                LoadEvent::Finished => {
+                LoadEvent::Finished if !failed.get() => {
                     let url = web_view.uri().map(|s| s.to_string()).unwrap_or_default();
                     started_emit.send(BrowserEvent::LoadingFinished {
                         navigation: started_counter.get(),
@@ -501,6 +508,7 @@ impl Session {
         let failed_emit = self.emit.clone();
         let failed_counter = self.navigation.clone();
         web_view.connect_load_failed(move |_web_view, _event, uri, load_error| {
+            load_failed.set(true);
             failed_emit.send(BrowserEvent::LoadingFinished {
                 navigation: failed_counter.get(),
                 url: uri.to_string(),
@@ -513,7 +521,9 @@ impl Session {
         let url_emit = self.emit.clone();
         web_view.connect_notify_local(Some("uri"), move |web_view, _pspec| {
             if let Some(url) = web_view.uri() {
-                url_emit.send(BrowserEvent::UrlChanged { url: url.to_string() });
+                url_emit.send(BrowserEvent::UrlChanged {
+                    url: url.to_string(),
+                });
             }
         });
 
@@ -530,9 +540,7 @@ impl Session {
         web_view.connect_web_process_terminated(move |_web_view, reason| {
             let reason = match reason {
                 WebProcessTerminationReason::Crashed
-                | WebProcessTerminationReason::ExceededMemoryLimit => {
-                    error::RENDER_PROCESS_EXITED
-                }
+                | WebProcessTerminationReason::ExceededMemoryLimit => error::RENDER_PROCESS_EXITED,
                 _ => error::UNKNOWN_PROCESS_EXITED,
             };
             process_emit.send(BrowserEvent::ProcessFailed {
@@ -545,6 +553,7 @@ impl Session {
     /// engine can commit them.
     fn attach_navigation(&self, web_view: &WebView) {
         let emit = self.emit.clone();
+        let tls_ports = self.tls_ports.clone();
         web_view.connect_decide_policy(move |_web_view, decision, decision_type| {
             if decision_type != PolicyDecisionType::NavigationAction {
                 return false;
@@ -557,10 +566,10 @@ impl Session {
                 .and_then(|action| action.request())
                 .and_then(|request| request.uri())
                 .unwrap_or_default();
-            if Origin::parse(&uri).is_none() {
+            if Origin::parse(&uri).is_none() || !tls_ports.borrow_mut().admit(&uri) {
                 decision.ignore();
                 emit.send(BrowserEvent::ActionBlocked {
-                    action: "non-HTTP navigation".into(),
+                    action: "unsupported navigation or another TLS port on this host".into(),
                 });
                 return true;
             }
@@ -603,11 +612,6 @@ impl Session {
                 // A challenge from another origin gets no answer: the secret
                 // belongs to the console the user opened, not to whatever
                 // the page decides to embed.
-                let reported = targets
-                    .first()
-                    .map(|target| diagnostic_origin(target))
-                    .unwrap_or_else(|| "<unknown>".into());
-                eprintln!("not answering an authentication challenge for {reported}");
                 request.cancel();
                 return true;
             }
@@ -616,7 +620,6 @@ impl Session {
             if used > MAX_AUTH_ATTEMPTS {
                 // Answering again with the same rejected secret would loop
                 // until the navigation timed out.
-                eprintln!("credentials rejected for {}", challenge_diagnostic(request));
                 request.cancel();
                 return true;
             }
@@ -637,47 +640,31 @@ impl Session {
         });
     }
 
-    /// Turns TLS failures into decisions: remembered approvals become real
-    /// exceptions, everything else is reported and refused.
+    /// Report TLS failures without broadening an origin approval to a host.
     fn attach_certificates(&self, web_view: &WebView) {
         let emit = self.emit.clone();
         let policy = self.policy.clone();
-        let origin = self.origin.clone();
-        let context = self.context.clone();
-        let legacy_allow = self.args.allow_invalid_certificates;
         web_view.connect_load_failed_with_tls_errors(
-            move |web_view, failing_uri, certificate, _flags| {
+            move |_web_view, failing_uri, certificate, _flags| {
                 // Fail closed even if retrieving or decoding the presented
                 // certificate fails before its fingerprint can be shown.
                 let Some(target_origin) = Origin::parse(failing_uri) else {
-                    return true;
+                    return false;
                 };
                 let Some(fingerprint) = certificate
                     .certificate_pem()
                     .as_deref()
                     .and_then(crate::certificate::fingerprint)
                 else {
-                    return true;
+                    return false;
                 };
-                let legacy =
-                    legacy_allow && origin.borrow().as_ref().is_some_and(|saved| saved.allows(failing_uri));
-                if legacy || policy.borrow().allows(target_origin.as_str(), &fingerprint) {
-                    // The exception is remembered by the context for the
-                    // helper's lifetime, so the retry below succeeds without
-                    // another round of signal handling.
-                    if let Some(host) = url::Url::parse(failing_uri)
-                        .ok()
-                        .and_then(|url| url.host_str().map(str::to_string))
-                    {
-                        context.allow_tls_certificate_for_host(certificate, &host);
-                        web_view.reload();
-                    }
-                    return true;
-                }
-                policy.borrow_mut().reject(
-                    target_origin.as_str().into(),
-                    fingerprint.clone(),
-                );
+                // WebKitGTK's exception API trusts a host across *all* ports,
+                // including subresources and WebSockets. Never widen an origin
+                // approval into that process-wide exception. Valid system trust
+                // still works; private CAs must be installed in the trust store.
+                policy
+                    .borrow_mut()
+                    .reject(target_origin.as_str().into(), fingerprint.clone());
                 emit.send(BrowserEvent::CertificateRejected {
                     origin: target_origin.as_str().into(),
                     fingerprint,
@@ -694,8 +681,10 @@ impl Session {
         let emit = self.emit.clone();
         web_view.connect_key_press_event(move |_web_view, event| {
             let key = match event.keyval() {
-                k if k == gdk::keys::Key::Tab || k == gdk::keys::Key::ISO_Left_Tab => 0x09,
-                k if k == gdk::keys::Key::w || k == gdk::keys::Key::W => 0x57,
+                k if k == gdk::keys::constants::Tab || k == gdk::keys::constants::ISO_Left_Tab => {
+                    0x09
+                }
+                k if k == gdk::keys::constants::w || k == gdk::keys::constants::W => 0x57,
                 _ => return glib::Propagation::Proceed,
             };
             let state = event.state();
@@ -740,14 +729,13 @@ impl Session {
         });
 
         let download_emit = self.emit.clone();
-        self.context.connect_download_started(
-            move |_context, download| {
+        self.context
+            .connect_download_started(move |_context, download| {
                 download.cancel();
                 download_emit.send(BrowserEvent::ActionBlocked {
                     action: "download".into(),
                 });
-            },
-        );
+            });
 
         // An embedded view has no place to open a menu into: every entry
         // would either do nothing or contradict the policy above.
@@ -790,11 +778,11 @@ impl Session {
     fn report_navigation(&mut self, url: &str) -> Outcome {
         match self.webview.as_ref() {
             Some(web_view) => {
-                if Origin::parse(url).is_none() {
+                if Origin::parse(url).is_none() || !self.tls_ports.borrow_mut().admit(url) {
                     // A refused navigation is reported as blocked: the tab
                     // stays open so the user can edit the address and retry.
                     self.emit.send(BrowserEvent::ActionBlocked {
-                        action: "Only HTTP and HTTPS navigation is supported".into(),
+                        action: "Only HTTP/HTTPS and one TLS port per host are supported".into(),
                     });
                 } else {
                     web_view.load_uri(url);
@@ -836,11 +824,12 @@ fn create_context(args: &Args) -> Result<WebContext, String> {
             args.user_data_dir.display()
         )
     })?;
-    let manager = glib::Object::builder::<WebsiteDataManager>()
-        .property(
-            "base-directory",
-            args.user_data_dir.to_string_lossy().to_string(),
-        )
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&args.user_data_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|_| "cannot protect the browser profile directory")?;
+    let manager = WebsiteDataManager::builder()
+        .base_data_directory(args.user_data_dir.join("data").to_string_lossy())
+        .base_cache_directory(args.user_data_dir.join("cache").to_string_lossy())
         .build();
     if let Some(proxy) = args.proxy.as_deref() {
         // WebKitGTK needs the `socks://` spelling; the desktop sends the
@@ -869,34 +858,28 @@ fn scheme_name(scheme: AuthenticationScheme) -> String {
     .to_string()
 }
 
-/// URLs the saved origin is compared against for this challenge.
-///
-/// A normal challenge carries a security origin. Proxy challenges carry
-/// none, so the host on both schemes is the best available identity for an
-/// allow decision — a proxy on another machine would not match the saved
-/// origin and is refused, fail closed.
+/// Proxy and unknown-origin challenges never receive a saved page credential.
 fn challenge_targets(request: &AuthenticationRequest) -> Vec<String> {
-    if let Some(origin) = request.security_origin() {
-        if let (Some(protocol), Some(host)) = (origin.protocol(), origin.host()) {
-            return vec![format!("{}://{}:{}", protocol, host, origin.port())];
-        }
+    if request.is_for_proxy() {
+        return Vec::new();
     }
-    let Some(host) = request.host() else {
+    let Some(origin) = request.security_origin() else {
         return Vec::new();
     };
-    let port = request.port();
-    vec![
-        format!("https://{}:{}", host, port),
-        format!("http://{}:{}", host, port),
-    ]
-}
-
-/// Origin-only information for one challenge, for diagnostics.
-fn challenge_diagnostic(request: &AuthenticationRequest) -> String {
-    challenge_targets(request)
-        .first()
-        .map(|target| diagnostic_origin(target))
-        .unwrap_or_else(|| "<unknown>".into())
+    let (Some(protocol), Some(host)) = (origin.protocol(), origin.host()) else {
+        return Vec::new();
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = origin.port();
+    vec![if port == 0 {
+        format!("{protocol}://{host}")
+    } else {
+        format!("{protocol}://{host}:{port}")
+    }]
 }
 
 /// Turns a load failure into a name the application can localize.
@@ -912,7 +895,7 @@ fn load_error_code(load_error: &glib::Error) -> &'static str {
     if load_error.matches(NetworkError::Transport) {
         return error::web_error_code(12); // cannot_connect
     }
-    if load_error.domain() == gio::TlsError::quark() {
+    if load_error.is::<gio::TlsError>() {
         return error::CERTIFICATE_INVALID;
     }
     "unexpected_error"
