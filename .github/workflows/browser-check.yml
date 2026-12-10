@@ -84,6 +84,8 @@ jobs:
       - run: cargo clippy --locked --target "${{ matrix.target }}" -p nyaterm-browser-helper --all-targets
       - run: dbus-run-session -- xvfb-run -a cargo test --locked --target "${{ matrix.target }}" -p nyaterm-native-protocol -p nyaterm-browser-helper -- --test-threads=1
       - run: cargo build --locked --release --target "${{ matrix.target }}" -p nyaterm-browser-helper
+      # Toolchain setup changes HOME after checkout configured its Git trust.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: python3 scripts/release/components.py package --component browser --target "${{ matrix.target }}" --runtime glibc-2.35 --host-version "$HOST_VERSION" --archive "target/browser-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@v4
         with:
