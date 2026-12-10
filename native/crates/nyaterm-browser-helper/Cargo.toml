@@ -1,11 +1,11 @@
 [package]
 name = "nyaterm-browser-helper"
-version = "1.0.0"
+version = "1.1.0"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "WebView2 host process for NyaTerm browser connections"
+description = "WebView2 and WebKitGTK host process for NyaTerm browser connections"
 
 [[bin]]
 name = "nyaterm-browser-helper"
@@ -32,6 +32,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-channel = "2"
 gtk = "0.18"
 gdk = "0.18"
 gdkx11 = "0.18"
@@ -39,5 +40,3 @@ glib = "0.18"
 gio = "0.18"
 webkit2gtk = { version = "2.0", features = ["v2_40"] }
 x11rb = "0.13"
-
-[target.'cfg(not(windows))'.dependencies]

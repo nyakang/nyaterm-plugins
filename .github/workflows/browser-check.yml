@@ -50,3 +50,42 @@ jobs:
         with:
           name: native-browser-${{ matrix.target }}
           path: native/target/browser-${{ matrix.target }}.zip
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    timeout-minutes: 35
+    env:
+      HOST_VERSION: ${{ inputs.host_version || '>=2.0.9, <3' }}
+      GDK_BACKEND: x11
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      # GitHub job containers run as root; this is confined to the test runner.
+      WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: '1'
+    defaults:
+      run:
+        working-directory: native
+        shell: bash
+    steps:
+      - run: apt-get update && apt-get install -y ca-certificates curl git build-essential pkg-config python3 libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-x11
+        working-directory: /
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - run: cargo clippy --locked --target "${{ matrix.target }}" -p nyaterm-browser-helper --all-targets
+      - run: dbus-run-session -- xvfb-run -a cargo test --locked --target "${{ matrix.target }}" -p nyaterm-native-protocol -p nyaterm-browser-helper -- --test-threads=1
+      - run: cargo build --locked --release --target "${{ matrix.target }}" -p nyaterm-browser-helper
+      - run: python3 scripts/release/components.py package --component browser --target "${{ matrix.target }}" --runtime glibc-2.35 --host-version "$HOST_VERSION" --archive "target/browser-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-browser-${{ matrix.target }}
+          path: native/target/browser-${{ matrix.target }}.zip
