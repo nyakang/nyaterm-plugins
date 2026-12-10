@@ -72,7 +72,7 @@ jobs:
         working-directory: native
         shell: bash
     steps:
-      - run: apt-get update && apt-get install -y ca-certificates curl git build-essential pkg-config python3 libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-x11
+      - run: apt-get update && apt-get install -y ca-certificates curl git build-essential pkg-config python3 python3-tomli libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-x11
         working-directory: /
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
