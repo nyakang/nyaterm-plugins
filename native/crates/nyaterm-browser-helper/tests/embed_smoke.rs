@@ -10,7 +10,7 @@
 //! the Windows CI image has. When either is missing the test reports why instead
 //! of failing somewhere inside COM.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
@@ -217,17 +217,21 @@ fn hiding_a_view_suspends_it_and_resuming_keeps_the_page() {
     helper
         .send(BrowserCommand::SetVisible { visible: false })
         .expect("hide the view");
+    #[cfg(windows)]
     let suspended = wait_for(&mut helper, Duration::from_secs(10), |event| {
         matches!(event, BrowserEvent::Suspended { suspended: true })
     });
+    #[cfg(windows)]
     assert!(suspended, "hiding a view must suspend it");
 
     helper
         .send(BrowserCommand::SetVisible { visible: true })
         .expect("show the view");
+    #[cfg(windows)]
     let resumed = wait_for(&mut helper, Duration::from_secs(10), |event| {
         matches!(event, BrowserEvent::Suspended { suspended: false })
     });
+    #[cfg(windows)]
     assert!(resumed, "showing a view must resume it");
 
     // Exercise show overtaking the asynchronous suspension callback as well.

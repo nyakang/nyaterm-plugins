@@ -40,7 +40,7 @@ def component_platforms(component):
     # This is the required publication matrix, not every architecture the
     # manifest format can describe. Keep it aligned with native-components.yml.
     if component == "browser":
-        return {(target, runtime) for target, runtime in PLATFORMS if "windows" in target}
+        return {(target, runtime) for target, runtime in PLATFORMS if "windows" in target or runtime == "glibc-2.35"}
     if component == "x11":
         return {("x86_64-pc-windows-msvc", "windows-msvc")}
     # SPICE bundles glibc libraries and Android bundles a glibc adb. The musl

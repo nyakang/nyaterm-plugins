@@ -10,19 +10,24 @@ use std::time::{Duration, Instant};
 
 pub struct Helper {
     child: Child,
-    input: Mutex<ChildStdin>,
+    input: Mutex<Option<ChildStdin>>,
     events: mpsc::Receiver<BrowserEvent>,
     reader: Option<JoinHandle<()>>,
     profile: std::path::PathBuf,
 }
 impl Helper {
     pub fn spawn(path: &Path, profile: &str) -> Self {
+        Self::spawn_parent(path, profile, 0)
+    }
+    pub fn spawn_parent(path: &Path, profile: &str, parent: u64) -> Self {
         let profile = std::env::temp_dir().join(format!(
             "nyaterm-browser-test-{profile}-{}",
             std::process::id()
         ));
         let mut child = Command::new(path)
-            .args(["--parent-hwnd", "0", "--user-data-dir"])
+            .arg("--parent-hwnd")
+            .arg(parent.to_string())
+            .arg("--user-data-dir")
             .arg(&profile)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -30,7 +35,7 @@ impl Helper {
             .spawn()
             .unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        let input = Mutex::new(child.stdin.take().unwrap());
+        let input = Mutex::new(child.stdin.take());
         let (tx, events) = mpsc::sync_channel(256);
         let reader = Some(std::thread::spawn(move || {
             while let Ok(event) = read_frame(&mut stdout) {
@@ -48,7 +53,13 @@ impl Helper {
         }
     }
     pub fn send(&self, command: BrowserCommand) -> Result<(), FrameError> {
-        write_frame(&mut *self.input.lock().unwrap(), &command)
+        write_frame(
+            self.input.lock().unwrap().as_mut().expect("open input"),
+            &command,
+        )
+    }
+    pub fn close_input(&self) {
+        self.input.lock().unwrap().take();
     }
     pub fn drain_events(&self) -> Vec<BrowserEvent> {
         self.events.try_iter().collect()
@@ -60,7 +71,9 @@ impl Helper {
         !self.poll_exit()
     }
     pub fn shutdown(&mut self) {
-        let _ = self.send(BrowserCommand::Shutdown);
+        if self.input.lock().unwrap().is_some() {
+            let _ = self.send(BrowserCommand::Shutdown);
+        }
         let deadline = Instant::now() + Duration::from_millis(750);
         while self.poll_exit() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

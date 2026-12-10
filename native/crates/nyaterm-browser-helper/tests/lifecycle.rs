@@ -1,4 +1,4 @@
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 mod support;
 use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, PROTOCOL_VERSION, PhysicalRect,
@@ -42,5 +42,19 @@ fn shutdown_before_initialization_is_bounded() {
         "shutdown",
     );
     helper.shutdown();
+    assert!(helper.is_closed());
+}
+
+#[test]
+fn stdin_eof_exits_without_parent_killing_the_helper() {
+    let mut helper = support::Helper::spawn(
+        Path::new(env!("CARGO_BIN_EXE_nyaterm-browser-helper")),
+        "stdin-eof",
+    );
+    helper.close_input();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while helper.poll_exit() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(helper.is_closed());
 }

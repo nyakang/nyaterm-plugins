@@ -56,9 +56,27 @@ pub fn proxy_endpoint(input: &str) -> Option<String> {
     Some(url.as_str().trim_end_matches('/').to_owned())
 }
 
+/// A proxy endpoint in the dialect WebKitGTK's `NetworkProxySettings` speaks.
+///
+/// Chromium understands the versioned `socks5://` and `socks4://` schemes, but
+/// WebKitGTK only recognizes `socks://` and treats it as covering socks5,
+/// socks4a and socks4. Passing a Chromium URI straight through makes a SOCKS
+/// proxy silently inactive on Linux, so the helper converts it here. The input
+/// still goes through `proxy_endpoint` first: no credentials, switches or
+/// bypass lists can reach the GIO/GTK layer.
+pub fn webkit_proxy_uri(input: &str) -> Option<String> {
+    let endpoint = proxy_endpoint(input)?;
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let scheme = match scheme {
+        "socks4" | "socks5" => "socks",
+        other => other,
+    };
+    Some(format!("{scheme}://{rest}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Origin, diagnostic_origin, proxy_endpoint};
+    use super::{Origin, diagnostic_origin, proxy_endpoint, webkit_proxy_uri};
 
     #[test]
     fn authorization_uses_scheme_host_and_effective_port() {
@@ -91,6 +109,33 @@ mod tests {
             proxy_endpoint("socks5://[::1]:1080"),
             Some("socks5://[::1]:1080".into())
         );
+    }
+
+    #[test]
+    fn webkit_gets_the_socks_scheme_both_engines_can_agree_on() {
+        assert_eq!(
+            webkit_proxy_uri("socks5://127.0.0.1:1080"),
+            Some("socks://127.0.0.1:1080".into())
+        );
+        assert_eq!(
+            webkit_proxy_uri("socks4://proxy.internal:1080"),
+            Some("socks://proxy.internal:1080".into())
+        );
+        assert_eq!(
+            webkit_proxy_uri("socks5://[::1]:1080"),
+            Some("socks://[::1]:1080".into())
+        );
+        assert_eq!(
+            webkit_proxy_uri("http://proxy.internal:8080"),
+            Some("http://proxy.internal:8080".into())
+        );
+        assert_eq!(
+            webkit_proxy_uri("https://proxy.internal:8443"),
+            Some("https://proxy.internal:8443".into())
+        );
+        // The conversion never relaxes the injection checks.
+        assert!(webkit_proxy_uri("socks5://u:p@proxy:1080").is_none());
+        assert!(webkit_proxy_uri("http://proxy:8080 --no-sandbox").is_none());
     }
     #[test]
     fn logs_never_contain_url_secrets() {

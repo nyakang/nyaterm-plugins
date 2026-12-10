@@ -34,6 +34,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
+use crate::accelerator::application_accelerator;
+use crate::credentials::Credentials;
 use crate::emitter::Emitter;
 use crate::suspension::platform::Suspension;
 
@@ -52,25 +54,6 @@ const TLS_PORT_BLOCKED: &str = "another TLS port on this host; open a separate c
 /// finish and the tab would look frozen. Two attempts cover the ordinary
 /// "the device asked twice" case and still stop on a rejection.
 const MAX_AUTH_ATTEMPTS: u8 = 2;
-
-/// Identity and secret for HTTP authentication challenges.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Credentials {
-    pub username: String,
-    pub password: String,
-}
-
-impl Drop for Credentials {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.password);
-    }
-}
-
-impl Credentials {
-    fn is_empty(&self) -> bool {
-        self.username.is_empty() && self.password.is_empty()
-    }
-}
 
 /// Everything a view needs at creation time besides its window and geometry.
 pub struct ViewOptions<'a> {
@@ -996,20 +979,6 @@ fn describe_webview2_error(error: webview2_com::Error) -> String {
     format!("WebView2 could not start: {text}")
 }
 
-/// Whether the application owns this keystroke while a page has focus.
-///
-/// A pure function so the decision is testable without a webview. Only `Ctrl`
-/// combinations with no `Alt` are taken: `Alt` belongs to menus and to the page,
-/// and anything without `Ctrl` is either typing or a page shortcut.
-fn application_accelerator(key: u32, modifiers: u32) -> bool {
-    use nyaterm_native_protocol::browser::modifier;
-    if modifiers & modifier::CTRL == 0 || modifiers & modifier::ALT != 0 {
-        return false;
-    }
-    // VK_TAB, VK_W.
-    matches!(key, 0x09 | 0x57)
-}
-
 /// The `WWW-Authenticate` value the server sent with this challenge.
 fn read_challenge(args: &ICoreWebView2BasicAuthenticationRequestedEventArgs) -> String {
     let mut challenge = PWSTR::null();
@@ -1054,34 +1023,4 @@ fn js_string(text: &str) -> String {
     }
     quoted.push('"');
     quoted
-}
-
-#[cfg(test)]
-mod tests {
-    use super::application_accelerator;
-
-    #[test]
-    fn only_the_combinations_the_application_defines_are_taken() {
-        use nyaterm_native_protocol::browser::modifier::{ALT, CTRL, SHIFT};
-
-        // VK_TAB with and without shift: next and previous tab.
-        assert!(application_accelerator(0x09, CTRL));
-        assert!(application_accelerator(0x09, CTRL | SHIFT));
-        // VK_W: close the tab the user is looking at.
-        assert!(application_accelerator(0x57, CTRL));
-
-        // Everything else has to reach the page: typing, the page's own
-        // shortcuts, and Alt combinations that belong to menus.
-        assert!(!application_accelerator(0x09, 0));
-        assert!(!application_accelerator(0x57, ALT));
-        assert!(!application_accelerator(0x57, CTRL | ALT));
-        assert!(
-            !application_accelerator(0x41, CTRL),
-            "Ctrl+A stays with the page"
-        );
-        assert!(
-            !application_accelerator(0x52, CTRL),
-            "Ctrl+R reloads nobody's tab"
-        );
-    }
 }

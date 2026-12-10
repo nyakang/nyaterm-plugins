@@ -19,6 +19,8 @@ class ComponentsTests(unittest.TestCase):
         self.assertEqual(components.component_platforms("browser"), {
             ("x86_64-pc-windows-msvc", "windows-msvc"),
             ("aarch64-pc-windows-msvc", "windows-msvc"),
+            ("x86_64-unknown-linux-gnu", "glibc-2.35"),
+            ("aarch64-unknown-linux-gnu", "glibc-2.35"),
         })
         self.assertEqual(components.ipc_version("browser"), 2)
 
