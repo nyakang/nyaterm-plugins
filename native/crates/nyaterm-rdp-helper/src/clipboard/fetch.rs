@@ -44,6 +44,20 @@ pub(super) struct FetchReply {
 }
 
 impl RemoteFetchState {
+    /// Drop every pending and queued remote fetch and bump the generation past
+    /// any still-in-flight reply. Call this when clipboard ownership or direction
+    /// changes so a late FormatDataResponse (no request identifier) cannot land
+    /// on the wrong fetch.
+    pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.latest = None;
+    }
+
+    pub fn peek_generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Opens a new remote clipboard generation and returns the format to request
     /// now, or `None` when an earlier request is still waiting for its reply.
     pub fn begin_format_list(
