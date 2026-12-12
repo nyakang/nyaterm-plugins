@@ -19,7 +19,9 @@ use nyaterm_remote_desktop::RdpControlMessage;
 use super::files::{build_local_snapshot, to_filetime};
 use super::{ClipboardBridge, ClipboardInput};
 use crate::Outbound;
-use nyaterm_remote_desktop::clipboard::{ClipboardAccess, ClipboardContent, ClipboardEvent};
+use nyaterm_remote_desktop::clipboard::{
+    ClipboardAccess, ClipboardCommand, ClipboardContent, ClipboardEvent,
+};
 
 struct ProtocolHarness {
     bridge: Arc<ClipboardBridge>,
@@ -296,6 +298,53 @@ fn remote_copy_is_delivered_over_ipc_and_does_not_disable_later_local_copies() {
     harness.outgoing();
     harness.receive(ClipboardPdu::FormatListResponse(FormatListResponse::Ok));
     harness.request_text("new local text");
+}
+
+#[test]
+fn local_snapshot_supersedes_pending_text_and_allows_the_next_remote_copy() {
+    let mut harness = ProtocolHarness::new();
+    harness.connect();
+    let formats = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+    let list = || ClipboardPdu::FormatList(FormatList::new_unicode(&formats, true).unwrap());
+    harness.receive(list());
+    assert_eq!(harness.outgoing().len(), 1);
+
+    harness
+        .bridge
+        .command(ClipboardCommand::Snapshot {
+            epoch: 0,
+            revision: 1,
+            content: ClipboardContent::Text("local".into()),
+        })
+        .unwrap();
+    assert_eq!(harness.outgoing().len(), 1);
+    harness.receive(ClipboardPdu::FormatListResponse(FormatListResponse::Ok));
+    harness.request_text("local");
+    harness.receive(ClipboardPdu::FormatDataResponse(
+        OwnedFormatDataResponse::new_unicode_string("obsolete"),
+    ));
+    assert!(harness.output.try_recv().is_err(), "local copy wins");
+    assert!(harness.messages.try_recv().is_err());
+
+    harness.receive(list());
+    assert_eq!(harness.outgoing().len(), 1);
+    harness.receive(ClipboardPdu::FormatDataResponse(
+        OwnedFormatDataResponse::new_unicode_string("current"),
+    ));
+    let Outbound::Control(message) = harness.output.try_recv().unwrap() else {
+        panic!("expected clipboard event");
+    };
+    assert!(matches!(
+        *message,
+        RdpControlMessage::ManagedClipboardEvent {
+            event: ClipboardEvent::Ready {
+                request: 2,
+                content: ClipboardContent::Text(text),
+                ..
+            },
+            ..
+        } if text == "current"
+    ));
 }
 
 #[test]

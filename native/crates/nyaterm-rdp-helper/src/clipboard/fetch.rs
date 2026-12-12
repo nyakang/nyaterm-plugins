@@ -8,16 +8,16 @@ pub(super) enum FetchKind {
     FileList,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FetchRequest {
-    generation: u64,
-    kind: FetchKind,
-    format: ClipboardFormatId,
+#[derive(Debug)]
+enum ReplyAction {
+    Accept(FetchKind),
+    Discard,
+    FetchNext(FetchKind, ClipboardFormatId),
 }
 
 #[derive(Debug)]
 struct PendingFetch {
-    request: FetchRequest,
+    action: ReplyAction,
     sent_at: Instant,
     timeout_reported: bool,
 }
@@ -32,9 +32,7 @@ struct PendingFetch {
 /// only the newest queued request once the current one is settled.
 #[derive(Debug, Default)]
 pub(super) struct RemoteFetchState {
-    generation: u64,
     pending: Option<PendingFetch>,
-    latest: Option<FetchRequest>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -44,44 +42,37 @@ pub(super) struct FetchReply {
 }
 
 impl RemoteFetchState {
-    /// Opens a new remote clipboard generation and returns the format to request
-    /// now, or `None` when an earlier request is still waiting for its reply.
+    /// A new offer or cancellation supersedes the payload, not the wire request.
+    /// Only its reply can release the slot, even across ownership changes.
     pub fn begin_format_list(
         &mut self,
         desired: Option<(FetchKind, ClipboardFormatId)>,
     ) -> Option<ClipboardFormatId> {
-        self.generation = self.generation.wrapping_add(1);
-        let Some((kind, format)) = desired else {
-            self.latest = None;
+        if let Some(pending) = &mut self.pending {
+            pending.action = match desired {
+                Some((kind, format)) => ReplyAction::FetchNext(kind, format),
+                None => ReplyAction::Discard,
+            };
             return None;
-        };
-        let request = FetchRequest {
-            generation: self.generation,
-            kind,
-            format,
-        };
-        if self.pending.is_some() {
-            self.latest = Some(request);
-            None
-        } else {
-            self.pending = Some(PendingFetch {
-                request,
-                sent_at: Instant::now(),
-                timeout_reported: false,
-            });
-            Some(format)
         }
+        desired.map(|(kind, format)| self.start(kind, format))
     }
 
-    /// Settles the oldest outstanding request with the reply that just arrived.
     pub fn finish_reply(&mut self, kind: FetchKind, is_error: bool) -> FetchReply {
-        let accepted = self.pending.take().is_some_and(|pending| {
-            !is_error
-                && pending.request.generation == self.generation
-                && pending.request.kind == kind
-        });
-        let next = self.latest.take().map(|request| self.start(request));
-        FetchReply { accepted, next }
+        let Some(pending) = self.pending.take() else {
+            return FetchReply::default();
+        };
+        match pending.action {
+            ReplyAction::Accept(expected) => FetchReply {
+                accepted: !is_error && kind == expected,
+                next: None,
+            },
+            ReplyAction::Discard => FetchReply::default(),
+            ReplyAction::FetchNext(kind, format) => FetchReply {
+                accepted: false,
+                next: Some(self.start(kind, format)),
+            },
+        }
     }
 
     /// Reports a timeout once, retaining the outstanding request until its reply.
@@ -99,13 +90,13 @@ impl RemoteFetchState {
         true
     }
 
-    fn start(&mut self, request: FetchRequest) -> ClipboardFormatId {
+    fn start(&mut self, kind: FetchKind, format: ClipboardFormatId) -> ClipboardFormatId {
         self.pending = Some(PendingFetch {
-            request,
+            action: ReplyAction::Accept(kind),
             sent_at: Instant::now(),
             timeout_reported: false,
         });
-        request.format
+        format
     }
 }
 

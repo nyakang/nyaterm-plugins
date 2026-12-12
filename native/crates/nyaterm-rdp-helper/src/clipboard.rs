@@ -351,7 +351,6 @@ impl ClipboardBridge {
                 }
                 if epoch != state.epoch || access == ClipboardAccess::Disabled {
                     self.cancel_remote("Clipboard ownership changed");
-                    self.queue_remote_fetch(None);
                     state.revision = 0;
                     state.request = state.request.wrapping_add(1);
                     // Revocation also prevents serving old local file snapshots.
@@ -383,7 +382,6 @@ impl ClipboardBridge {
                     return Ok(());
                 }
                 self.cancel_remote("Local clipboard changed");
-                self.queue_remote_fetch(None);
                 match content {
                     ClipboardContent::Text(text) => self.set_local_text(text)?,
                     ClipboardContent::Files(paths) => {
@@ -488,6 +486,11 @@ impl ClipboardBridge {
     }
 
     fn cancel_remote(&self, reason: &str) {
+        self.cancel_remote_transfer(reason);
+        self.queue_remote_fetch(None);
+    }
+
+    fn cancel_remote_transfer(&self, reason: &str) {
         self.publish_transfer(
             RdpClipboardTransferStatus::Cancelled,
             Some(reason.to_string()),
@@ -649,7 +652,8 @@ impl CliprdrBackend for TextClipboardBackend {
             .managed
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        self.bridge.cancel_remote("Remote clipboard changed");
+        self.bridge
+            .cancel_remote_transfer("Remote clipboard changed");
         if state.access != ClipboardAccess::Active {
             self.bridge.queue_remote_fetch(None);
             return;
