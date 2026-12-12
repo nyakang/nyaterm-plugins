@@ -14,6 +14,13 @@ from components import digest, inspect, sign_bytes, verify_signature
 INDEX_KEY = "native/v1/index.json"
 
 
+def component_index_key(component):
+    # Older clients deserialize a closed enum before checking host_version.
+    if component in {"x11", "browser", "mtp"}:
+        return f"native/v1/{component}/index.json"
+    return INDEX_KEY
+
+
 class R2:
     def __init__(self):
         self.bucket = os.environ.get("R2_BUCKET", "nyaterm")
@@ -75,17 +82,28 @@ def merge(index, releases):
     return {"schema_version": 1, "releases": [entries[key] for key in sorted(entries)]}
 
 
+def fetch_index(store, index_key, path):
+    previous = store.fetch(index_key, path)
+    if previous is None:
+        return {"schema_version": 1, "releases": []}, None
+    if path.stat().st_size > 4 * 1024 * 1024:
+        raise ValueError("native index size limit")
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    verify_signature(envelope["index"].encode(), envelope["signature"])
+    return json.loads(envelope["index"]), previous
+
+
 def publish(directory: Path, store, report=None):
     packages = sorted(directory.rglob("*.zip"))
     if not packages:
         raise ValueError("no component packages")
     records = [(path, *release_record(path)) for path in packages]
-    # Old clients deserialize a closed enum before checking host_version.
-    # Keep newer component identities out of their shared index.
-    for component, index_key in [(None, INDEX_KEY), ("x11", "native/v1/x11/index.json"), ("browser", "native/v1/browser/index.json"), ("mtp", "native/v1/mtp/index.json")]:
-        selected = [item for item in records if (item[2].get("component") == component if component else item[2].get("component") not in {"x11", "browser", "mtp"})]
-        if selected:
-            _publish_records(selected, store, report, index_key)
+    by_index = {}
+    for item in records:
+        key = component_index_key(item[2].get("component"))
+        by_index.setdefault(key, []).append(item)
+    for index_key, selected in by_index.items():
+        _publish_records(selected, store, report, index_key)
 
 
 def _publish_records(records, store, report, index_key):
@@ -96,15 +114,7 @@ def _publish_records(records, store, report, index_key):
         report["verified_assets"] = []
     with tempfile.TemporaryDirectory(prefix="native-index-") as temporary:
         path = Path(temporary) / "index.json"
-        previous = store.fetch(index_key, path)
-        if previous:
-            if path.stat().st_size > 4 * 1024 * 1024:
-                raise ValueError("native index size limit")
-            envelope = json.loads(path.read_text(encoding="utf-8"))
-            verify_signature(envelope["index"].encode(), envelope["signature"])
-            index = json.loads(envelope["index"])
-        else:
-            index = {"schema_version": 1, "releases": []}
+        index, previous = fetch_index(store, index_key, path)
         updated = merge(index, [record for _, _, record in records])
         raw = json.dumps(updated, sort_keys=True, separators=(",", ":"))
         envelope = json.dumps({"index": raw, "signature": sign_bytes(raw.encode())}, sort_keys=True) + "\n"

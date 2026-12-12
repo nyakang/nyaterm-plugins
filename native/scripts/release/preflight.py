@@ -5,8 +5,29 @@ import argparse
 import base64
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
+import tempfile
+
+from components import IDS, component_version
+from publish import R2, component_index_key, fetch_index, merge
+
+
+class VersionConflict(ValueError):
+    pass
+
+
+def check_version(component, store):
+    version = component_version(component)
+    with tempfile.TemporaryDirectory(prefix="native-preflight-") as temporary:
+        index, _ = fetch_index(store, component_index_key(component), Path(temporary) / "index.json")
+    for release in merge(index, [])["releases"]:
+        if release["component"] == component and release["version"] == version:
+            raise VersionConflict(
+                f"{component} {version} is already published. Bump native/crates/nyaterm-{component}-helper/Cargo.toml "
+                "and update native/Cargo.lock before publishing."
+            )
 
 
 def configuration(env):
@@ -44,12 +65,18 @@ def signing():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("configuration", "tools", "signing"))
+    parser.add_argument("stage", choices=("configuration", "tools", "signing", "version"))
+    parser.add_argument("--component", choices=IDS)
     args = parser.parse_args()
+    if args.stage == "version" and not args.component:
+        parser.error("--component required for version check")
     try:
         if args.stage == "configuration": configuration(os.environ)
         elif args.stage == "tools": tools()
+        elif args.stage == "version": check_version(args.component, R2())
         else: signing()
-    except (ValueError, OSError, subprocess.SubprocessError):
+    except VersionConflict as error:
+        raise SystemExit(f"::error::{error}") from None
+    except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError):
         # Never print subprocess command lines or signing-tool diagnostics.
         raise SystemExit(f"Native {args.stage} preflight failed; check protected configuration and tools") from None

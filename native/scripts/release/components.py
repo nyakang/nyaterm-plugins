@@ -36,6 +36,14 @@ PUBLIC_KEY = Path(__file__).with_name("updater-public-key.txt")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
+def component_version(component: str) -> str:
+    manifest = ROOT / f"crates/nyaterm-{component}-helper/Cargo.toml"
+    version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+    if not VERSION.fullmatch(version):
+        raise ValueError("invalid component version")
+    return version
+
+
 def component_platforms(component):
     # This is the required publication matrix, not every architecture the
     # manifest format can describe. Keep it aligned with native-components.yml.
@@ -318,7 +326,7 @@ def main() -> None:
         return
     if not args.runtime or not args.archive:
         parser.error("runtime and archive are required for packaging")
-    version = tomllib.loads((ROOT / f"crates/nyaterm-{args.component}-helper/Cargo.toml").read_text())["package"]["version"]
+    version = component_version(args.component)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with tempfile.TemporaryDirectory(prefix="native-package-") as temporary:
         directory = Path(temporary)

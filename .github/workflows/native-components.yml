@@ -44,6 +44,14 @@ jobs:
         with: { node-version: '22' }
       - run: sudo apt-get update && sudo apt-get install -y minisign
       - run: python scripts/release/preflight.py signing
+      - name: Check native version against the signed index
+        env:
+          COMPONENT: ${{ inputs.component }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+        run: python scripts/release/preflight.py version --component "$COMPONENT"
 
   build:
     needs: preflight
