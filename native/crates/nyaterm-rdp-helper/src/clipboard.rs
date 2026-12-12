@@ -3,8 +3,6 @@ use nyaterm_remote_desktop::clipboard::{
     ClipboardAccess, ClipboardCommand, ClipboardContent, ClipboardEvent,
 };
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -23,20 +21,6 @@ use nyaterm_remote_desktop::{
 };
 
 use super::Outbound;
-
-/// Append a debug line to `/tmp/nyaterm-clip.log`, so it survives regardless
-/// of how the helper process is spawned (stderr is often piped).
-macro_rules! clip_log {
-    ($($arg:tt)*) => {{
-        let _ = (|| -> std::io::Result<()> {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/nyaterm-clip.log")?;
-            writeln!(f, "[CLIP] {}", format!($($arg)*))
-        })();
-    }};
-}
 
 mod fetch;
 mod files;
@@ -319,12 +303,6 @@ impl ClipboardBridge {
     }
 
     pub(super) fn command(&self, command: ClipboardCommand) -> anyhow::Result<()> {
-        let label = match &command {
-            ClipboardCommand::Observed { .. } => "Observed",
-            ClipboardCommand::Authorize { .. } => "Authorize",
-            ClipboardCommand::Snapshot { .. } => "Snapshot",
-        };
-        clip_log!("command enter: {}", label);
         // Directory scanning can be slow. Do it on the bounded snapshot worker,
         // outside the protocol/authorization gate, and revalidate before using it.
         let prepared = if let ClipboardCommand::Snapshot {
@@ -373,7 +351,6 @@ impl ClipboardBridge {
                 }
                 if epoch != state.epoch || access == ClipboardAccess::Disabled {
                     self.cancel_remote("Clipboard ownership changed");
-                    self.queue_remote_fetch(None);
                     state.revision = 0;
                     state.request = state.request.wrapping_add(1);
                     // Revocation also prevents serving old local file snapshots.
@@ -398,32 +375,13 @@ impl ClipboardBridge {
                 revision,
                 content,
             } => {
-                clip_log!(
-                    "Snapshot check: cmd_epoch={} state.epoch={} cmd_rev={} state.rev={} access={:?}",
-                    epoch, state.epoch, revision, state.revision, state.access
-                );
                 if epoch != state.epoch
                     || state.access != ClipboardAccess::Active
                     || revision <= state.revision
                 {
-                    clip_log!(
-                        "Snapshot EARLY RETURN: epoch_ok={} access_active={} rev_new={}",
-                        epoch == state.epoch,
-                        state.access == ClipboardAccess::Active,
-                        revision > state.revision
-                    );
                     return Ok(());
                 }
-                // Local user copied content. We must NOT touch the remote-fetch
-                // state machine: remote copy events are still valid and must
-                // still be served, only our outgoing advertisement changes.
-                // Cancel in-progress *file* downloads only so we don't keep
-                // writing stale remote files into a clipboard the user just
-                // replaced. Text fetches are independent and can finish.
-                self.files
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .cancel_remote();
+                self.cancel_remote("Local clipboard changed");
                 match content {
                     ClipboardContent::Text(text) => self.set_local_text(text)?,
                     ClipboardContent::Files(paths) => {
@@ -454,7 +412,6 @@ impl ClipboardBridge {
                     }
                 }
                 state.revision = revision;
-                clip_log!("Snapshot OK: state.revision={}", state.revision);
             }
         }
         Ok(())
@@ -529,6 +486,11 @@ impl ClipboardBridge {
     }
 
     fn cancel_remote(&self, reason: &str) {
+        self.cancel_remote_transfer(reason);
+        self.queue_remote_fetch(None);
+    }
+
+    fn cancel_remote_transfer(&self, reason: &str) {
         self.publish_transfer(
             RdpClipboardTransferStatus::Cancelled,
             Some(reason.to_string()),
@@ -537,10 +499,6 @@ impl ClipboardBridge {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .cancel_remote();
-        self.fetch
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .reset();
     }
 
     pub(super) fn cancel_transfer(&self, transfer_id: &str) {
@@ -664,13 +622,11 @@ impl CliprdrBackend for TextClipboardBackend {
     }
 
     fn on_ready(&mut self) {
-        clip_log!("Cliprdr on_ready");
         self.bridge.advertise_current();
         self.bridge.start_watcher();
     }
 
     fn on_request_format_list(&mut self) {
-        clip_log!("Cliprdr on_request_format_list (remote asking what formats we offer)");
         self.bridge.advertise_initial();
     }
 
@@ -686,10 +642,6 @@ impl CliprdrBackend for TextClipboardBackend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        clip_log!(
-            "on_remote_copy: {} formats",
-            available_formats.len()
-        );
         let _operation = self
             .bridge
             .operations
@@ -700,9 +652,9 @@ impl CliprdrBackend for TextClipboardBackend {
             .managed
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        self.bridge.cancel_remote("Remote clipboard changed");
+        self.bridge
+            .cancel_remote_transfer("Remote clipboard changed");
         if state.access != ClipboardAccess::Active {
-            clip_log!("  access is not Active, skipping");
             self.bridge.queue_remote_fetch(None);
             return;
         }
@@ -743,12 +695,6 @@ impl CliprdrBackend for TextClipboardBackend {
             .unwrap_or_else(|p| p.into_inner())
             .access
             == ClipboardAccess::Active;
-        clip_log!(
-            "on_format_data_request: format={:?}, active={}, local_text_len={}",
-            request.format,
-            active,
-            self.bridge.local_text().len()
-        );
         let response = if active && request.format == ClipboardFormatId::CF_UNICODETEXT {
             OwnedFormatDataResponse::new_unicode_string(&self.bridge.local_text())
         } else {
@@ -759,10 +705,6 @@ impl CliprdrBackend for TextClipboardBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        clip_log!(
-            "on_format_data_response: is_error={}",
-            response.is_error()
-        );
         let _operation = self
             .bridge
             .operations
@@ -771,22 +713,10 @@ impl CliprdrBackend for TextClipboardBackend {
         let reply = self
             .bridge
             .finish_remote_fetch(FetchKind::Text, response.is_error());
-        clip_log!(
-            "  finish_remote_fetch: accepted={}, next_format={:?}, fetch_gen={}",
-            reply.accepted,
-            reply.next,
-            self.bridge
-                .fetch
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .peek_generation()
-        );
         if !reply.accepted {
-            clip_log!("  REPLY REJECTED! generation or kind mismatch");
             return;
         }
         if let Ok(text) = response.to_unicode_string() {
-            clip_log!("  publishing remote text len={}", text.len());
             self.bridge.publish_remote_text(text);
         }
     }

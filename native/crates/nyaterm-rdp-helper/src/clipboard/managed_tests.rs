@@ -109,8 +109,33 @@ fn revoked_remote_response_cannot_be_published_under_a_new_epoch() {
     assert!(matches!(output.try_recv().unwrap(), Outbound::Control(_)));
     authorize(&bridge, 2, ClipboardAccess::Disabled, temp.path());
     authorize(&bridge, 3, ClipboardAccess::Active, temp.path());
+    backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+    output.try_recv().unwrap();
+    assert!(
+        messages.try_recv().is_err(),
+        "old request still outstanding"
+    );
     backend.on_format_data_response(OwnedFormatDataResponse::new_unicode_string("old"));
     assert!(output.try_recv().is_err());
+    assert!(matches!(
+        messages.try_recv().unwrap(),
+        ClipboardMessage::SendInitiatePaste(_)
+    ));
+    backend.on_format_data_response(OwnedFormatDataResponse::new_unicode_string("new"));
+    let Outbound::Control(message) = output.try_recv().unwrap() else {
+        panic!("expected clipboard event");
+    };
+    assert!(matches!(
+        *message,
+        RdpControlMessage::ManagedClipboardEvent {
+            event: ClipboardEvent::Ready {
+                epoch: 3,
+                content: ClipboardContent::Text(text),
+                ..
+            },
+            ..
+        } if text == "new"
+    ));
 }
 
 #[test]
