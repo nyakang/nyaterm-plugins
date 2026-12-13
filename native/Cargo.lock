@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-vnc-helper"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "nyaterm-native-protocol",
  "sha2 0.11.1",
@@ -5023,7 +5023,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vnc-rs"
 version = "0.6.0"
-source = "git+https://github.com/nyakang/vnc-rs?rev=2f0a835baf62d4fdd7a1ba1108165469360147a3#2f0a835baf62d4fdd7a1ba1108165469360147a3"
+source = "git+https://github.com/nyakang/vnc-rs?rev=76c47c318a57a334bdb3d2110833899b2aee9351#76c47c318a57a334bdb3d2110833899b2aee9351"
 dependencies = [
  "aes 0.8.4",
  "async_io_stream",

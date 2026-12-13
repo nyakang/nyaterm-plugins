@@ -1463,16 +1463,6 @@ fn classify_vnc_error(error: vnc::VncError) -> VncError {
             VncErrorKind::Authentication,
             "VNC authentication failed".to_string(),
         ),
-        vnc::VncError::CredentialTooLong {
-            field: "classic VNC password",
-            actual,
-            limit,
-        } => (
-            VncErrorKind::Authentication,
-            format!(
-                "The VNC server only offers classic VNC Authentication, which accepts at most {limit} password characters, but the saved password has {actual}. Use only the first {limit} characters."
-            ),
-        ),
         vnc::VncError::CredentialTooLong { .. } => {
             (VncErrorKind::Authentication, error.to_string())
         }
@@ -1773,16 +1763,7 @@ mod tests {
     }
 
     #[test]
-    fn overlong_classic_password_explains_the_eight_character_limit() {
-        let error = classify_vnc_error(vnc::VncError::CredentialTooLong {
-            field: "classic VNC password",
-            actual: 10,
-            limit: 8,
-        });
-        assert_eq!(error.kind, VncErrorKind::Authentication);
-        assert!(error.message.contains("at most 8"));
-        assert!(error.message.contains("has 10"));
-
+    fn overlong_ra2_username_is_an_authentication_error() {
         let error = classify_vnc_error(vnc::VncError::CredentialTooLong {
             field: "RA2 username",
             actual: 256,
