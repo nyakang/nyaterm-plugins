@@ -445,6 +445,12 @@ impl Session {
             protocol: PROTOCOL_VERSION,
             runtime,
             scale_milli,
+            // WebView2 already scopes exceptions to the presented certificate
+            // and the saved origin, so the capability is the same one Linux
+            // reports.
+            capabilities: vec![
+                nyaterm_native_protocol::browser::capability::CERTIFICATE_EXCEPTION.into(),
+            ],
         });
         self.report_navigation(&url)
     }

@@ -45,6 +45,7 @@ use nyaterm_native_protocol::browser::{
 
 use crate::accelerator::application_accelerator;
 use crate::args::Args;
+use crate::certificate::{TlsFailure, TlsPortPolicy, classify_tls_failure, fingerprint};
 use crate::credentials::Credentials;
 use crate::emitter::Emitter;
 
@@ -69,6 +70,11 @@ const MAX_FIND_MATCHES: u32 = 1000;
 /// produces another challenge for the same URL, and answering it again with
 /// the same secret would loop forever.
 const MAX_AUTH_ATTEMPTS: u8 = 2;
+
+/// How many consecutive releases one failure episode may trigger. A host the
+/// engine never exempts (an unexpected host spelling, a future API change)
+/// would otherwise be retried forever; the host then fails closed instead.
+const MAX_CERTIFICATE_RETRIES: u8 = 3;
 
 enum Outcome {
     Continue,
@@ -212,7 +218,15 @@ struct Session {
     auth_attempts: Rc<Cell<u8>>,
     /// One session's temporary certificate decisions.
     policy: Rc<RefCell<CertificatePolicy>>,
-    tls_ports: Rc<RefCell<crate::certificate::TlsPortPolicy>>,
+    /// The URI whose certificate was just rejected, so an approval can retry
+    /// that navigation instead of the document already on screen.
+    rejected_navigation: Rc<RefCell<Option<String>>>,
+    /// Set when a TLS failure is released. WebKitGTK still reports that
+    /// attempt as finished, so its spurious completion is skipped.
+    released_tls_failure: Rc<Cell<bool>>,
+    /// Consecutive releases without a successful load, bounding the retry.
+    certificate_retries: Rc<Cell<u8>>,
+    tls_ports: Rc<RefCell<TlsPortPolicy>>,
     /// The saved connection origin, set by `Initialize`.
     origin: Rc<RefCell<Option<Origin>>>,
     navigation: Rc<Cell<u64>>,
@@ -274,7 +288,10 @@ impl Session {
             credentials: Rc::new(RefCell::new(Credentials::default())),
             auth_attempts: Rc::new(Cell::new(0)),
             policy: Rc::new(RefCell::new(CertificatePolicy::default())),
-            tls_ports: Rc::new(RefCell::new(crate::certificate::TlsPortPolicy::default())),
+            rejected_navigation: Rc::new(RefCell::new(None)),
+            released_tls_failure: Rc::new(Cell::new(false)),
+            certificate_retries: Rc::new(Cell::new(0)),
+            tls_ports: Rc::new(RefCell::new(TlsPortPolicy::default())),
             origin: Rc::new(RefCell::new(None)),
             navigation: Rc::new(Cell::new(0)),
             visible: false,
@@ -296,12 +313,22 @@ impl Session {
                 fingerprint,
             } => {
                 // Approval is bound to the certificate the user saw this
-                // session; the reload then fails the TLS handshake again, and
-                // the policy in the `load-failed-with-tls-errors` handler
-                // turns the remembered decision into a real exception.
-                let approved = self.policy.borrow_mut().approve(origin, fingerprint);
-                if approved {
-                    self.emit.send(BrowserEvent::ActionBlocked { action: "WebKitGTK cannot scope certificate exceptions to an origin; install a trusted server certificate".into() });
+                // session. The retry repeats the handshake, and the policy in
+                // the `load-failed-with-tls-errors` handler turns the
+                // remembered decision into an origin-scoped exception.
+                if !self.policy.borrow_mut().approve(origin, fingerprint) {
+                    return Outcome::Continue;
+                }
+                // A rejected navigation never committed a document, and
+                // `reload` would repeat the page already on screen — or do
+                // nothing at all in a fresh tab — so retry the URI whose
+                // certificate was approved.
+                let failed_navigation = self.rejected_navigation.borrow_mut().take();
+                if let Some(web_view) = self.webview.as_ref() {
+                    match failed_navigation {
+                        Some(uri) => web_view.load_uri(&uri),
+                        None => web_view.reload(),
+                    }
                 }
                 Outcome::Continue
             }
@@ -461,6 +488,9 @@ impl Session {
             protocol: PROTOCOL_VERSION,
             runtime: "WebKitGTK".into(),
             scale_milli,
+            capabilities: vec![
+                nyaterm_native_protocol::browser::capability::CERTIFICATE_EXCEPTION.into(),
+            ],
         });
         self.report_navigation(&url)
     }
@@ -472,6 +502,10 @@ impl Session {
         let started_emit = self.emit.clone();
         let started_attempts = self.auth_attempts.clone();
         let started_counter = self.navigation.clone();
+        let started_rejected = self.rejected_navigation.clone();
+        let started_released = self.released_tls_failure.clone();
+        let finished_released = started_released.clone();
+        let finished_retries = self.certificate_retries.clone();
         web_view.connect_load_changed(move |web_view, event| {
             match event {
                 LoadEvent::Started => {
@@ -481,6 +515,10 @@ impl Session {
                     // load, not to lock a user out of a page they navigate
                     // back to.
                     started_attempts.set(0);
+                    // A new navigation supersedes the URI whose certificate
+                    // was rejected; a later approval must not retry it.
+                    *started_rejected.borrow_mut() = None;
+                    started_released.set(false);
                     started_counter.set(started_counter.get().wrapping_add(1));
                     let url = web_view.uri().map(|s| s.to_string()).unwrap_or_default();
                     started_emit.send(BrowserEvent::LoadingStarted {
@@ -489,6 +527,13 @@ impl Session {
                     });
                 }
                 LoadEvent::Finished if !failed.get() => {
+                    // A released certificate failure still finishes the
+                    // attempt that produced it; only the retry that follows
+                    // reports the real outcome.
+                    if finished_released.replace(false) {
+                        return;
+                    }
+                    finished_retries.set(0);
                     let url = web_view.uri().map(|s| s.to_string()).unwrap_or_default();
                     started_emit.send(BrowserEvent::LoadingFinished {
                         navigation: started_counter.get(),
@@ -520,7 +565,9 @@ impl Session {
 
         let url_emit = self.emit.clone();
         web_view.connect_notify_local(Some("uri"), move |web_view, _pspec| {
-            if let Some(url) = web_view.uri() {
+            // A view without a document reports an empty URI while it clears;
+            // an empty `url_changed` would read as a navigation to nowhere.
+            if let Some(url) = web_view.uri().filter(|uri| !uri.as_str().is_empty()) {
                 url_emit.send(BrowserEvent::UrlChanged {
                     url: url.to_string(),
                 });
@@ -640,38 +687,80 @@ impl Session {
         });
     }
 
-    /// Report TLS failures without broadening an origin approval to a host.
+    /// Releases a certificate exception only for the saved origin or for a
+    /// certificate this tab already had approved, and only for a server trust
+    /// failure the user can actually act on.
     fn attach_certificates(&self, web_view: &WebView) {
         let emit = self.emit.clone();
         let policy = self.policy.clone();
+        let origin = self.origin.clone();
+        let context = self.context.clone();
+        let rejected_navigation = self.rejected_navigation.clone();
+        let released_tls_failure = self.released_tls_failure.clone();
+        let certificate_retries = self.certificate_retries.clone();
+        let allow_invalid_certificates = self.args.allow_invalid_certificates;
         web_view.connect_load_failed_with_tls_errors(
-            move |_web_view, failing_uri, certificate, _flags| {
+            move |web_view, failing_uri, certificate, flags| {
                 // Fail closed even if retrieving or decoding the presented
                 // certificate fails before its fingerprint can be shown.
-                let Some(target_origin) = Origin::parse(failing_uri) else {
-                    return false;
-                };
-                let Some(fingerprint) = certificate
+                let presented = certificate
                     .certificate_pem()
                     .as_deref()
-                    .and_then(crate::certificate::fingerprint)
-                else {
-                    return false;
-                };
-                // WebKitGTK's exception API trusts a host across *all* ports,
-                // including subresources and WebSockets. Never widen an origin
-                // approval into that process-wide exception. Valid system trust
-                // still works; private CAs must be installed in the trust store.
-                policy
-                    .borrow_mut()
-                    .reject(target_origin.as_str().into(), fingerprint.clone());
-                emit.send(BrowserEvent::CertificateRejected {
-                    origin: target_origin.as_str().into(),
-                    fingerprint,
+                    .and_then(fingerprint);
+                let trusted = presented.as_deref().is_some_and(|fingerprint| {
+                    Origin::parse(failing_uri)
+                        .is_some_and(|target| policy.borrow().allows(target.as_str(), fingerprint))
                 });
-                // Propagating lets `load-failed` report the failure, which
-                // keeps the LoadingFinished bookkeeping in exactly one place.
-                false
+                match classify_tls_failure(
+                    failing_uri,
+                    presented.as_deref(),
+                    server_trust_failure(flags),
+                    allow_invalid_certificates,
+                    origin.borrow().as_ref(),
+                    trusted,
+                ) {
+                    TlsFailure::Allow { host } => {
+                        let attempts = certificate_retries.get().saturating_add(1);
+                        if attempts > MAX_CERTIFICATE_RETRIES {
+                            // The exception never reached this host; stop
+                            // retrying and let the load fail.
+                            return false;
+                        }
+                        certificate_retries.set(attempts);
+                        // WebKitGTK keeps this exception for the rest of the
+                        // helper session and applies it to one host, so the
+                        // navigation port policy above remains the bound on
+                        // how far a tab can reach. Nothing is persisted.
+                        context.allow_tls_certificate_for_host(certificate, &host);
+                        // A handled TLS failure still finishes the attempt, so
+                        // the page is loaded again once the exception is in
+                        // place.
+                        released_tls_failure.set(true);
+                        retry_after_exception(web_view, failing_uri);
+                        // Handled: no `load-failed` is emitted for this
+                        // attempt, so it cannot be reported as a failure.
+                        true
+                    }
+                    TlsFailure::Reject {
+                        origin,
+                        fingerprint,
+                    } => {
+                        certificate_retries.set(0);
+                        policy
+                            .borrow_mut()
+                            .reject(origin.clone(), fingerprint.clone());
+                        *rejected_navigation.borrow_mut() = Some(failing_uri.to_string());
+                        emit.send(BrowserEvent::CertificateRejected {
+                            origin,
+                            fingerprint,
+                        });
+                        // Propagating lets `load-failed` report the failure,
+                        // which keeps the LoadingFinished bookkeeping in
+                        // exactly one place.
+                        false
+                    }
+                    TlsFailure::Closed => false,
+                }
             },
         );
     }
@@ -882,6 +971,31 @@ fn challenge_targets(request: &AuthenticationRequest) -> Vec<String> {
     }]
 }
 
+/// Loads `uri` again once the current signal emission returns, so a granted
+/// certificate exception applies to a fresh navigation rather than a
+/// re-entrant one.
+fn retry_after_exception(web_view: &WebView, uri: &str) {
+    let uri = uri.to_string();
+    let web_view = web_view.clone();
+    glib::idle_add_local_once(move || web_view.load_uri(&uri));
+}
+
+/// Whether the engine reported a server certificate the trust store rejects.
+///
+/// Only those flags describe something a user can approve. An empty set, an
+/// unknown generic error or any bit outside the server trust chain (a proxy or
+/// client certificate problem) must keep the load failed.
+fn server_trust_failure(flags: gio::TlsCertificateFlags) -> bool {
+    use gio::TlsCertificateFlags;
+    let releasable = TlsCertificateFlags::UNKNOWN_CA
+        | TlsCertificateFlags::BAD_IDENTITY
+        | TlsCertificateFlags::NOT_ACTIVATED
+        | TlsCertificateFlags::EXPIRED
+        | TlsCertificateFlags::REVOKED
+        | TlsCertificateFlags::INSECURE;
+    !flags.is_empty() && releasable.contains(flags)
+}
+
 /// Turns a load failure into a name the application can localize.
 ///
 /// WebKitGTK reports a `glib::Error` whose domain is either its own network
@@ -903,7 +1017,8 @@ fn load_error_code(load_error: &glib::Error) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::scheme_name;
+    use super::{scheme_name, server_trust_failure};
+    use gio::TlsCertificateFlags;
     use webkit2gtk::AuthenticationScheme;
 
     #[test]
@@ -914,6 +1029,28 @@ mod tests {
         assert_eq!(scheme_name(AuthenticationScheme::Negotiate), "negotiate");
         assert_eq!(scheme_name(AuthenticationScheme::HtmlForm), "form");
         assert_eq!(scheme_name(AuthenticationScheme::Default), "unknown");
+    }
+
+    #[test]
+    fn only_a_server_trust_failure_may_be_released() {
+        for flags in [
+            TlsCertificateFlags::UNKNOWN_CA,
+            TlsCertificateFlags::BAD_IDENTITY,
+            TlsCertificateFlags::EXPIRED,
+            TlsCertificateFlags::NOT_ACTIVATED,
+            TlsCertificateFlags::REVOKED,
+            TlsCertificateFlags::INSECURE,
+            TlsCertificateFlags::UNKNOWN_CA | TlsCertificateFlags::BAD_IDENTITY,
+        ] {
+            assert!(server_trust_failure(flags), "{flags:?}");
+        }
+        for flags in [
+            TlsCertificateFlags::empty(),
+            TlsCertificateFlags::GENERIC_ERROR,
+            TlsCertificateFlags::UNKNOWN_CA | TlsCertificateFlags::GENERIC_ERROR,
+        ] {
+            assert!(!server_trust_failure(flags), "{flags:?}");
+        }
     }
 
     #[test]
