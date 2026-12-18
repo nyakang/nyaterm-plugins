@@ -43,15 +43,17 @@ Wayland embedding, musl and the glibc-2.31 package lane are not supported.
 `--check-runtime` checks the actual GTK/X11 runtime without opening a page; exit 3
 means it is unavailable. The application runs this probe off its UI thread.
 
-Linux releases a certificate failure only in two cases: the failing URI belongs
-to the saved connection origin and the connection's allow-invalid-certificates
-switch is on, or this tab approved that exact certificate for its origin. The
-host then calls WebKitGTK's per-host exception for this helper session only;
-nothing is persisted and TLS verification is never disabled globally. Proxy
-authentication, client-certificate failures, an unreadable certificate and
-redirects to another host fail closed. WebKitGTK applies an exception to every
-port on a hostname, so the one-TLS-port-per-host navigation policy remains the
-bound on how far a tab can reach; installing the appliance's private CA in the
+Linux can retry a failed HTTPS load when the connection allows invalid
+certificates for its saved origin or the user approves the presented certificate
+for that origin. The helper accepts an approval only while the failed navigation
+is pending. The exception then lasts for this helper session. Redirects to
+other hosts cannot inherit it.
+
+The helper rejects revoked certificates, insecure algorithms, generic TLS
+errors and unreadable certificates even with the switch enabled. The exception
+does not apply to proxy authentication or client certificates. WebKitGTK applies
+an exception to every port on a hostname, so the helper limits navigation to
+one TLS port per host. Installing the appliance's private CA in the
 system trust store is still the recommended setup. A rejected certificate is
 retried after approval, and an empty active URI is never reported as a
 navigation. A released TLS failure never falls back to a direct or

@@ -995,9 +995,7 @@ fn server_trust_failure(flags: gio::TlsCertificateFlags) -> bool {
     let releasable = TlsCertificateFlags::UNKNOWN_CA
         | TlsCertificateFlags::BAD_IDENTITY
         | TlsCertificateFlags::NOT_ACTIVATED
-        | TlsCertificateFlags::EXPIRED
-        | TlsCertificateFlags::REVOKED
-        | TlsCertificateFlags::INSECURE;
+        | TlsCertificateFlags::EXPIRED;
     !flags.is_empty() && releasable.contains(flags)
 }
 
@@ -1043,14 +1041,16 @@ mod tests {
             TlsCertificateFlags::BAD_IDENTITY,
             TlsCertificateFlags::EXPIRED,
             TlsCertificateFlags::NOT_ACTIVATED,
-            TlsCertificateFlags::REVOKED,
-            TlsCertificateFlags::INSECURE,
             TlsCertificateFlags::UNKNOWN_CA | TlsCertificateFlags::BAD_IDENTITY,
         ] {
             assert!(server_trust_failure(flags), "{flags:?}");
         }
         for flags in [
             TlsCertificateFlags::empty(),
+            TlsCertificateFlags::REVOKED,
+            TlsCertificateFlags::INSECURE,
+            TlsCertificateFlags::UNKNOWN_CA | TlsCertificateFlags::REVOKED,
+            TlsCertificateFlags::EXPIRED | TlsCertificateFlags::INSECURE,
             TlsCertificateFlags::GENERIC_ERROR,
             TlsCertificateFlags::UNKNOWN_CA | TlsCertificateFlags::GENERIC_ERROR,
         ] {

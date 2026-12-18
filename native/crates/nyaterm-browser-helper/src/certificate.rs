@@ -70,12 +70,17 @@ pub fn classify_tls_failure(
     let Some(fingerprint) = fingerprint else {
         return TlsFailure::Closed;
     };
-    if !server_trust {
+    if !server_trust || fingerprint.is_empty() {
         return TlsFailure::Closed;
     }
     let Some(target) = Origin::parse(failing_uri) else {
         return TlsFailure::Closed;
     };
+    // Origin is also used for ordinary HTTP navigation. Only TLS origins
+    // can receive a session certificate decision.
+    if !target.as_str().starts_with("https://") {
+        return TlsFailure::Closed;
+    }
     // The connection switch covers the saved destination only; a redirect or a
     // subresource pointing at another host still fails closed. A trusted
     // certificate covers the origin the user actually approved.
@@ -147,6 +152,17 @@ mod tls_failure_tests {
         assert_eq!(
             classify_tls_failure(
                 "https://device.test:8443/",
+                Some(""),
+                true,
+                true,
+                Some(&saved()),
+                true
+            ),
+            TlsFailure::Closed
+        );
+        assert_eq!(
+            classify_tls_failure(
+                "https://device.test:8443/",
                 None,
                 true,
                 true,
@@ -174,7 +190,12 @@ mod tls_failure_tests {
 
     #[test]
     fn an_unparsable_failing_uri_fails_closed() {
-        for uri in ["", "file:///tmp/page", "https://user:pass@device.test/"] {
+        for uri in [
+            "",
+            "http://device.test:8443/",
+            "file:///tmp/page",
+            "https://user:pass@device.test/",
+        ] {
             assert_eq!(
                 classify_tls_failure(uri, Some("a"), true, true, Some(&saved()), true),
                 TlsFailure::Closed
@@ -197,11 +218,10 @@ mod tls_failure_tests {
                 host: "device.test".into()
             }
         );
-        // Another port, scheme or host stays a rejection the user may approve.
+        // Another port or host stays a rejection the user may approve.
         for uri in [
             "https://device.test/",
             "https://device.test:9443/",
-            "http://device.test:8443/",
             "https://other.test:8443/",
         ] {
             assert!(matches!(
