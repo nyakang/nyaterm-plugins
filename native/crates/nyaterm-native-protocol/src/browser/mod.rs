@@ -142,6 +142,23 @@ pub enum BrowserCommand {
     FindStop,
     /// Give the page keyboard focus.
     Focus,
+    /// Take keyboard focus back from the page.
+    ///
+    /// A webview is a real native child window, so `Focus` moves the platform
+    /// keyboard focus out of the application window and into the page. Hiding
+    /// the view is not enough to undo that: the child window can keep the focus
+    /// while invisible, and the application then receives no key events even
+    /// though it looks focused. A host that advertises
+    /// [`capability::FOCUS_RELEASE`] hands the focus back to the parent window
+    /// when it receives this.
+    Blur,
+    /// Replaces the set of keystrokes the application owns while a page has
+    /// focus. Keys outside this set reach the page, including typing, IME and
+    /// the page's own shortcuts. Sent only to a host that advertises
+    /// [`capability::ACCELERATOR_POLICY`].
+    SetAccelerators {
+        keys: Vec<Accelerator>,
+    },
     Ping {
         seq: u64,
     },
@@ -168,14 +185,34 @@ pub mod modifier {
     pub const ALT: u32 = 4;
 }
 
+/// One keystroke the application owns while a page has focus.
+///
+/// `key` is a virtual-key code and `modifiers` uses the bits above, the same
+/// vocabulary [`BrowserEvent::AcceleratorKey`] reports. The application builds
+/// these from its resolved keymap so a rebound shortcut follows the user's
+/// configuration instead of a hard-coded pair in the helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accelerator {
+    pub key: u32,
+    pub modifiers: u32,
+}
+
 /// Names a host may list in [`BrowserEvent::Ready`]'s `capabilities`.
 ///
 /// Strings rather than an enum: an application ignores a capability this build
-/// does not know, and a host only promises the capabilities it names.
+/// does not know, and a host only promises the capabilities it names. A command
+/// introduced after the first release therefore travels only to a host that
+/// advertised it, because an older host treats an unknown command as fatal.
 pub mod capability {
     /// The host can scope a certificate exception to the saved origin for the
     /// lifetime of one helper session.
     pub const CERTIFICATE_EXCEPTION: &str = "certificate_exception";
+    /// The host turns [`BrowserCommand::Blur`] into a real platform focus
+    /// release instead of ignoring it.
+    pub const FOCUS_RELEASE: &str = "focus_release";
+    /// The host accepts [`BrowserCommand::SetAccelerators`] and replaces its
+    /// built-in accelerator allowlist with the application's resolved keymap.
+    pub const ACCELERATOR_POLICY: &str = "accelerator_policy";
 }
 
 /// What the helper reports back.
@@ -364,8 +401,8 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        BrowserCommand, BrowserEvent, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION, PhysicalRect,
-        capability, encode_frame, read_frame, write_frame,
+        Accelerator, BrowserCommand, BrowserEvent, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        PhysicalRect, capability, encode_frame, modifier, read_frame, write_frame,
     };
 
     fn round_trip(command: BrowserCommand) -> BrowserCommand {
@@ -401,6 +438,19 @@ mod tests {
                 password: "s3cret".to_string(),
             },
             BrowserCommand::Focus,
+            BrowserCommand::Blur,
+            BrowserCommand::SetAccelerators {
+                keys: vec![
+                    Accelerator {
+                        key: 0x09,
+                        modifiers: modifier::CTRL,
+                    },
+                    Accelerator {
+                        key: 0x57,
+                        modifiers: modifier::CTRL | modifier::SHIFT,
+                    },
+                ],
+            },
             BrowserCommand::Ping { seq: 7 },
             BrowserCommand::Shutdown,
         ] {
@@ -559,4 +609,6 @@ mod tests {
 
 pub mod error;
 pub use error::{process_failed_code, web_error_code};
+pub mod keycode;
+pub use keycode::vk_for_key_name;
 pub mod policy;

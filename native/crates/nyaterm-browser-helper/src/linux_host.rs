@@ -43,7 +43,7 @@ use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, FrameError, PROTOCOL_VERSION, PhysicalRect,
 };
 
-use crate::accelerator::application_accelerator;
+use crate::accelerator::AcceleratorPolicy;
 use crate::args::Args;
 use crate::certificate::{TlsFailure, TlsPortPolicy, classify_tls_failure, fingerprint};
 use crate::credentials::Credentials;
@@ -230,6 +230,9 @@ struct Session {
     /// The saved connection origin, set by `Initialize`.
     origin: Rc<RefCell<Option<Origin>>>,
     navigation: Rc<Cell<u64>>,
+    /// Application-owned shortcuts while the page has focus; replaced from the
+    /// application's resolved keymap via `SetAccelerators`.
+    accelerators: AcceleratorPolicy,
     visible: bool,
     bounds: PhysicalRect,
 }
@@ -294,6 +297,7 @@ impl Session {
             tls_ports: Rc::new(RefCell::new(TlsPortPolicy::default())),
             origin: Rc::new(RefCell::new(None)),
             navigation: Rc::new(Cell::new(0)),
+            accelerators: AcceleratorPolicy::default(),
             visible: false,
             bounds: FALLBACK_BOUNDS,
         })
@@ -413,6 +417,10 @@ impl Session {
                 }
                 Outcome::Continue
             }
+            BrowserCommand::SetAccelerators { keys } => {
+                self.accelerators.replace(keys);
+                Outcome::Continue
+            }
             BrowserCommand::Ping { seq } => {
                 self.emit.send(BrowserEvent::Pong { seq });
                 Outcome::Continue
@@ -489,6 +497,7 @@ impl Session {
             scale_milli,
             capabilities: vec![
                 nyaterm_native_protocol::browser::capability::CERTIFICATE_EXCEPTION.into(),
+                nyaterm_native_protocol::browser::capability::ACCELERATOR_POLICY.into(),
             ],
         });
         self.report_navigation(&url)
@@ -768,13 +777,11 @@ impl Session {
     /// Forwards the combinations the application owns while a page has focus.
     fn attach_accelerator_keys(&self, web_view: &WebView) {
         let emit = self.emit.clone();
+        let accelerators = self.accelerators.clone();
         web_view.connect_key_press_event(move |_web_view, event| {
-            let key = match event.keyval() {
-                k if k == gdk::keys::constants::Tab || k == gdk::keys::constants::ISO_Left_Tab => {
-                    0x09
-                }
-                k if k == gdk::keys::constants::w || k == gdk::keys::constants::W => 0x57,
-                _ => return glib::Propagation::Proceed,
+            let name = event.keyval().name().unwrap_or_default();
+            let Some(key) = nyaterm_native_protocol::browser::vk_for_key_name(&name) else {
+                return glib::Propagation::Proceed;
             };
             let state = event.state();
             let mut modifiers = 0;
@@ -787,7 +794,7 @@ impl Session {
             if state.contains(gdk::ModifierType::MOD1_MASK) {
                 modifiers |= nyaterm_native_protocol::browser::modifier::ALT;
             }
-            if !application_accelerator(key, modifiers) {
+            if !accelerators.owns(key, modifiers) {
                 return glib::Propagation::Proceed;
             }
             // Taken, so the page never sees it: a console page would

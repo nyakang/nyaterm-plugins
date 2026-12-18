@@ -30,11 +30,13 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId};
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
-use crate::accelerator::application_accelerator;
+use crate::accelerator::AcceleratorPolicy;
 use crate::credentials::Credentials;
 use crate::emitter::Emitter;
 use crate::suspension::platform::Suspension;
@@ -86,6 +88,9 @@ pub struct View {
     auth_attempts: Arc<Mutex<u8>>,
     origin: Origin,
     certificate: Arc<Mutex<CertificatePolicy>>,
+    /// Application-owned shortcuts while the page has focus. Replaced when the
+    /// application sends its resolved keymap.
+    accelerators: AcceleratorPolicy,
 }
 
 impl View {
@@ -130,6 +135,7 @@ impl View {
             auth_attempts: Arc::new(Mutex::new(0)),
             origin: Origin::parse(origin_url).ok_or("unsupported browser origin")?,
             certificate: Arc::new(Mutex::new(CertificatePolicy::default())),
+            accelerators: AcceleratorPolicy::default(),
         };
         // A new tab is meant to be looked at, so it starts visible; the
         // application immediately corrects this if the tab is restored in the
@@ -433,6 +439,34 @@ impl View {
         }
     }
 
+    /// Replaces the shortcuts the application owns while the page has focus.
+    pub fn set_accelerators(&self, keys: Vec<nyaterm_native_protocol::browser::Accelerator>) {
+        self.accelerators.replace(keys);
+    }
+
+    /// Hands the keyboard focus back to the application's window.
+    ///
+    /// [`Self::focus`] moves the platform focus into the page, and hiding the
+    /// view afterwards does not move it out again: the container keeps the focus
+    /// while invisible, so the application stops receiving keys even though it
+    /// looks focused. `SetFocus` only accepts a window that belongs to the
+    /// calling thread, and the application window belongs to another process, so
+    /// the two input queues are attached for the duration of the call.
+    pub fn blur(&self, parent: HWND) {
+        unsafe {
+            let root = GetAncestor(parent, GA_ROOT);
+            let target = if root.0.is_null() { parent } else { root };
+            let own = GetCurrentThreadId();
+            let owner = GetWindowThreadProcessId(target, None);
+            let attached =
+                owner != 0 && owner != own && AttachThreadInput(own, owner, true).as_bool();
+            let _ = SetFocus(Some(target));
+            if attached {
+                let _ = AttachThreadInput(own, owner, false);
+            }
+        }
+    }
+
     /// Closes the controller. WebView2 keeps browser processes alive until this
     /// runs, which is the whole reason a tab that "closed" can still show up in
     /// the task manager.
@@ -477,6 +511,7 @@ impl View {
     /// taken — typing, IME and the page's own shortcuts must pass through.
     fn attach_accelerator_keys(&self, emit: Emitter) {
         let mut token = 0;
+        let accelerators = self.accelerators.clone();
         let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else { return Ok(()) };
             let mut key = 0u32;
@@ -496,13 +531,18 @@ impl View {
                     modifiers |= nyaterm_native_protocol::browser::modifier::ALT;
                 }
             }
-            if !application_accelerator(key, modifiers) {
+            if !accelerators.owns(key, modifiers) {
                 return Ok(());
             }
             // Taken, so the page never sees it: a console page would otherwise
-            // open its own tab or swallow the keystroke entirely.
+            // open its own tab or swallow the keystroke entirely. This also
+            // covers the release and the autorepeats of a taken combination,
+            // which must not reach the page either.
             unsafe {
                 let _ = args.SetHandled(true);
+            }
+            if !forwards_shortcut(&args) {
+                return Ok(());
             }
             emit.send(BrowserEvent::AcceleratorKey { key, modifiers });
             Ok(())
@@ -883,6 +923,33 @@ impl View {
     }
 }
 
+/// Whether one `AcceleratorKeyPressed` event should run the application action.
+///
+/// WebView2 raises the event for the release of an accelerator as well as for
+/// the press, and again for every autorepeat while the key is held. A single
+/// `Ctrl+Shift+P` therefore arrives twice, which the application sees as the
+/// action running twice — a quick-switch pane that closes and reopens. Only the
+/// press that is not a repeat may be forwarded; the reads cannot fail for an
+/// event this interface raises, and swallowing the action would be worse than
+/// forwarding it if they somehow did.
+fn forwards_shortcut(args: &ICoreWebView2AcceleratorKeyPressedEventArgs) -> bool {
+    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+    unsafe {
+        if args.KeyEventKind(&mut kind).is_err() || args.PhysicalKeyStatus(&mut status).is_err() {
+            return true;
+        }
+    }
+    forwards_key_event(kind, status.WasKeyDown.as_bool())
+}
+
+/// The filter itself, split out so the event-kind mapping is testable.
+fn forwards_key_event(kind: COREWEBVIEW2_KEY_EVENT_KIND, was_key_down: bool) -> bool {
+    let press = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+        || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+    press && !was_key_down
+}
+
 /// Address of the page, read through the out-parameter getter WebView2 exposes.
 fn page_source(webview: &ICoreWebView2) -> Option<String> {
     let mut source = PWSTR::null();
@@ -1023,4 +1090,52 @@ fn js_string(text: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+mod accelerator_event_tests {
+    use super::forwards_key_event;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP,
+    };
+
+    #[test]
+    fn one_press_forwards_once_and_its_release_forwards_nothing() {
+        // The failure this guards: WebView2 raises the event for the release
+        // too, so Ctrl+Shift+P ran the action twice and the pane closed and
+        // reopened.
+        assert!(forwards_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            false
+        ));
+        assert!(!forwards_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_held_key_forwards_only_its_first_press() {
+        assert!(forwards_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            false
+        ));
+        assert!(
+            !forwards_key_event(COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, true),
+            "an autorepeat must not run the action again"
+        );
+    }
+
+    #[test]
+    fn alt_combinations_count_as_presses() {
+        assert!(forwards_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+            false
+        ));
+        assert!(!forwards_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP,
+            true
+        ));
+    }
 }
