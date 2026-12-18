@@ -1,3 +1,6 @@
+// Each integration binary compiles this shared fixture and uses only its own subset.
+#![allow(dead_code)]
+
 use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, FrameError, read_frame, write_frame,
 };

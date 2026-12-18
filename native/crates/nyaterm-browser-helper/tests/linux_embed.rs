@@ -117,7 +117,7 @@ fn a_failed_load_never_reports_a_later_success_for_the_same_navigation() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     drop(listener);
-    let mut helper = support::Helper::spawn(
+    let helper = support::Helper::spawn(
         Path::new(env!("CARGO_BIN_EXE_nyaterm-browser-helper")),
         "load-failed",
     );
