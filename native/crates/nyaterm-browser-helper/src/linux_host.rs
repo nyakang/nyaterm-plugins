@@ -172,10 +172,13 @@ fn read_commands(sender: async_channel::Sender<BrowserCommand>) {
 }
 
 /// The X11 side of the embedding: one connection, the reparented webview
-/// window, and the two operations GTK cannot express itself.
+/// window, and the operations GTK cannot express itself.
 struct X11Embed {
     conn: x11rb::rust_connection::RustConnection,
     window: u32,
+    /// The application window this page was embedded into, which is where the
+    /// keyboard belongs whenever the page is not in front.
+    parent: u32,
 }
 
 impl X11Embed {
@@ -198,6 +201,18 @@ impl X11Embed {
         let _ = self
             .conn
             .set_input_focus(InputFocus::PARENT, self.window, CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+
+    /// Hands the X input focus back to the application window.
+    ///
+    /// Hiding the page does not move the focus out of it: the webview is a
+    /// window of its own, so the application behind it keeps receiving nothing
+    /// until the focus is set explicitly.
+    fn blur(&self) {
+        let _ = self
+            .conn
+            .set_input_focus(InputFocus::PARENT, self.parent, CURRENT_TIME);
         let _ = self.conn.flush();
     }
 }
@@ -278,7 +293,11 @@ impl Session {
                 .map_err(|error| format!("cannot embed the webview window: {error}"))?;
             conn.flush()
                 .map_err(|error| format!("cannot embed the webview window: {error}"))?;
-            Some(X11Embed { conn, window: xid })
+            Some(X11Embed {
+                conn,
+                window: xid,
+                parent,
+            })
         };
 
         Ok(Self {
@@ -417,6 +436,16 @@ impl Session {
                 }
                 Outcome::Continue
             }
+            BrowserCommand::Blur => {
+                // The page owns the keyboard in a window of its own, so leaving
+                // it has to move the X input focus back to the embedding
+                // application. A standalone run (no parent) has nothing to
+                // return it to and is left as it is.
+                if let Some(x11) = self.x11.as_ref() {
+                    x11.blur();
+                }
+                Outcome::Continue
+            }
             BrowserCommand::SetAccelerators { keys } => {
                 self.accelerators.replace(keys);
                 Outcome::Continue
@@ -497,6 +526,7 @@ impl Session {
             scale_milli,
             capabilities: vec![
                 nyaterm_native_protocol::browser::capability::CERTIFICATE_EXCEPTION.into(),
+                nyaterm_native_protocol::browser::capability::FOCUS_RELEASE.into(),
                 nyaterm_native_protocol::browser::capability::ACCELERATOR_POLICY.into(),
             ],
         });
@@ -779,8 +809,12 @@ impl Session {
         let emit = self.emit.clone();
         let accelerators = self.accelerators.clone();
         web_view.connect_key_press_event(move |_web_view, event| {
-            let name = event.keyval().name().unwrap_or_default();
-            let Some(key) = nyaterm_native_protocol::browser::vk_for_key_name(&name) else {
+            // GDK names the symbol without the `GDK_KEY_` prefix, in the letter
+            // case the modifiers imply, which is what the shared table expects.
+            let Some(name) = event.keyval().name() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(key) = nyaterm_native_protocol::browser::vk_for_key_name(name.as_str()) else {
                 return glib::Propagation::Proceed;
             };
             let state = event.state();
