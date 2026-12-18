@@ -196,8 +196,8 @@ mod tests {
         // the number the user saw before it was named.
         assert_eq!(web_error_code(5), CERTIFICATE_INVALID);
         assert!(is_certificate_error(CERTIFICATE_INVALID));
-        assert!(is_certificate_error(&web_error_code(1).to_string()));
-        assert!(is_certificate_error(&web_error_code(2).to_string()));
+        assert!(is_certificate_error(web_error_code(1)));
+        assert!(is_certificate_error(web_error_code(2)));
         assert!(!is_certificate_error(web_error_code(12)));
     }
 
@@ -205,15 +205,15 @@ mod tests {
     fn only_failures_a_retry_can_fix_are_transient() {
         // A console whose web service starts on demand answers the first
         // request with a reset and the second one normally.
-        assert!(super::is_transient_failure(&web_error_code(12)));
-        assert!(super::is_transient_failure(&web_error_code(10)));
+        assert!(super::is_transient_failure(web_error_code(12)));
+        assert!(super::is_transient_failure(web_error_code(10)));
         assert!(super::is_transient_failure("server_unreachable"));
         // Retrying these is either pointless or harmful: the name will not
         // resolve by waiting, a timeout already waited, and a certificate needs
         // a decision.
-        assert!(!super::is_transient_failure(&web_error_code(13)));
-        assert!(!super::is_transient_failure(&web_error_code(7)));
-        assert!(!super::is_transient_failure(&web_error_code(5)));
+        assert!(!super::is_transient_failure(web_error_code(13)));
+        assert!(!super::is_transient_failure(web_error_code(7)));
+        assert!(!super::is_transient_failure(web_error_code(5)));
         assert!(!super::is_transient_failure("a sentence, not a code"));
     }
 
@@ -249,7 +249,7 @@ mod tests {
         )));
         // A load failure is not a process failure, and the reverse.
         assert!(!super::is_process_failure(super::AUTHENTICATION_REQUIRED));
-        assert!(!super::is_fatal_process_failure(&web_error_code(5)));
+        assert!(!super::is_fatal_process_failure(web_error_code(5)));
     }
 
     #[test]

@@ -168,6 +168,16 @@ pub mod modifier {
     pub const ALT: u32 = 4;
 }
 
+/// Names a host may list in [`BrowserEvent::Ready`]'s `capabilities`.
+///
+/// Strings rather than an enum: an application ignores a capability this build
+/// does not know, and a host only promises the capabilities it names.
+pub mod capability {
+    /// The host can scope a certificate exception to the saved origin for the
+    /// lifetime of one helper session.
+    pub const CERTIFICATE_EXCEPTION: &str = "certificate_exception";
+}
+
 /// What the helper reports back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -177,6 +187,10 @@ pub enum BrowserEvent {
         protocol: u32,
         runtime: String,
         scale_milli: u32,
+        /// Optional host features from [`capability`]. Absent in an older host,
+        /// so an older application can ignore the field entirely.
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     /// The helper applied a rectangle; used to catch a view that never resized.
     BoundsApplied {
@@ -351,7 +365,7 @@ mod tests {
 
     use super::{
         BrowserCommand, BrowserEvent, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION, PhysicalRect,
-        encode_frame, read_frame, write_frame,
+        capability, encode_frame, read_frame, write_frame,
     };
 
     fn round_trip(command: BrowserCommand) -> BrowserCommand {
@@ -413,6 +427,70 @@ mod tests {
         assert_eq!(
             read_frame::<_, BrowserEvent>(&mut Cursor::new(buffer)).expect("decode"),
             event
+        );
+    }
+
+    #[test]
+    fn ready_from_an_older_host_without_capabilities_still_decodes() {
+        let mut buffer = Vec::new();
+        write_frame(
+            &mut buffer,
+            &serde_json::json!({
+                "event": "ready",
+                "protocol": PROTOCOL_VERSION,
+                "runtime": "WebView2",
+                "scale_milli": 1000,
+            }),
+        )
+        .expect("encode");
+        assert_eq!(
+            read_frame::<_, BrowserEvent>(&mut Cursor::new(buffer)).expect("decode"),
+            BrowserEvent::Ready {
+                protocol: PROTOCOL_VERSION,
+                runtime: "WebView2".into(),
+                scale_milli: 1000,
+                capabilities: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn capabilities_round_trip_and_unknown_ones_are_harmless() {
+        let mut buffer = Vec::new();
+        write_frame(
+            &mut buffer,
+            &serde_json::json!({
+                "event": "ready",
+                "protocol": PROTOCOL_VERSION,
+                "runtime": "WebKitGTK",
+                "scale_milli": 1500,
+                "capabilities": [capability::CERTIFICATE_EXCEPTION, "future_feature"],
+            }),
+        )
+        .expect("encode");
+        let event = read_frame::<_, BrowserEvent>(&mut Cursor::new(buffer)).expect("decode");
+        let BrowserEvent::Ready { capabilities, .. } = &event else {
+            panic!("expected a ready event, got {event:?}");
+        };
+        assert!(
+            capabilities
+                .iter()
+                .any(|name| name == capability::CERTIFICATE_EXCEPTION)
+        );
+        // A capability this build does not know neither fails the frame nor
+        // changes how the known ones are reported.
+        assert_eq!(capabilities.len(), 2);
+        assert_eq!(
+            event,
+            BrowserEvent::Ready {
+                protocol: PROTOCOL_VERSION,
+                runtime: "WebKitGTK".into(),
+                scale_milli: 1500,
+                capabilities: vec![
+                    capability::CERTIFICATE_EXCEPTION.into(),
+                    "future_feature".into(),
+                ],
+            }
         );
     }
 

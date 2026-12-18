@@ -1,3 +1,6 @@
+// Each integration binary compiles this shared fixture and uses only its own subset.
+#![allow(dead_code)]
+
 use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, FrameError, read_frame, write_frame,
 };
@@ -20,6 +23,9 @@ impl Helper {
         Self::spawn_parent(path, profile, 0)
     }
     pub fn spawn_parent(path: &Path, profile: &str, parent: u64) -> Self {
+        Self::spawn_with(path, profile, parent, &[])
+    }
+    pub fn spawn_with(path: &Path, profile: &str, parent: u64, extra: &[&str]) -> Self {
         let profile = std::env::temp_dir().join(format!(
             "nyaterm-browser-test-{profile}-{}",
             std::process::id()
@@ -29,6 +35,7 @@ impl Helper {
             .arg(parent.to_string())
             .arg("--user-data-dir")
             .arg(&profile)
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
