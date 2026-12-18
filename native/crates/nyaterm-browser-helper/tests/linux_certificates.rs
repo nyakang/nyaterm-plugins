@@ -264,9 +264,7 @@ impl Probe {
     }
 
     fn loaded_successfully(&self, url: &str) -> bool {
-        self.events.iter().any(|event| {
-            matches!(event, BrowserEvent::LoadingFinished { url: loaded, success: true, .. } if loaded == url)
-        })
+        self.events.iter().any(|event| loaded_page(event, url))
     }
 
     fn capabilities(&self) -> Option<Vec<String>> {
@@ -279,6 +277,14 @@ impl Probe {
 
 /// How long the real engine may take to reach the event a test waits for.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+
+// WebKit normalizes an origin-only URL to a document URL with a root path.
+// Compare full parsed URLs so negative assertions also catch a successful load.
+fn loaded_page(event: &BrowserEvent, expected: &str) -> bool {
+    let expected = url::Url::parse(expected).expect("valid test page URL");
+    matches!(event, BrowserEvent::LoadingFinished { url, success: true, .. }
+        if url::Url::parse(url).is_ok_and(|actual| actual == expected))
+}
 
 #[test]
 fn ready_declares_the_certificate_exception_capability() {
@@ -427,18 +433,32 @@ fn an_approved_certificate_retries_and_loads() {
     probe.initialize(&server.url, &server.url);
     let (origin, fingerprint) = probe.wait_for_rejection(LOAD_TIMEOUT);
     assert_eq!(origin, server.url);
-    probe.send(BrowserCommand::TrustCertificate {
+    let approval = BrowserCommand::TrustCertificate {
         origin,
         fingerprint,
-    });
+    };
+    probe.send(approval.clone());
     assert!(
-        probe.wait_for(Duration::from_secs(30), |event| matches!(
-            event,
-            BrowserEvent::LoadingFinished { url: loaded, success: true, .. } if loaded == &server.url
-        )),
+        probe.wait_for(LOAD_TIMEOUT, |event| loaded_page(event, &server.url)),
         "an approved certificate must load the page"
     );
     assert!(server.requests() >= 1);
+
+    // A delayed duplicate must not reload an already committed document.
+    probe.events.clear();
+    probe.send(approval);
+    probe.send(BrowserCommand::Ping { seq: 42 });
+    assert!(probe.wait_for(LOAD_TIMEOUT, |event| matches!(
+        event,
+        BrowserEvent::Pong { seq: 42 }
+    )));
+    probe.observe(Duration::from_millis(500));
+    assert!(
+        !probe
+            .events
+            .iter()
+            .any(|event| matches!(event, BrowserEvent::LoadingStarted { .. }))
+    );
 }
 
 #[test]

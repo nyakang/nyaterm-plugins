@@ -316,7 +316,9 @@ impl Session {
                 // session. The retry repeats the handshake, and the policy in
                 // the `load-failed-with-tls-errors` handler turns the
                 // remembered decision into an origin-scoped exception.
-                if !self.policy.borrow_mut().approve(origin, fingerprint) {
+                if self.rejected_navigation.borrow().is_none()
+                    || !self.policy.borrow_mut().approve(origin, fingerprint)
+                {
                     return Outcome::Continue;
                 }
                 // A rejected navigation never committed a document, and
@@ -324,11 +326,8 @@ impl Session {
                 // nothing at all in a fresh tab — so retry the URI whose
                 // certificate was approved.
                 let failed_navigation = self.rejected_navigation.borrow_mut().take();
-                if let Some(web_view) = self.webview.as_ref() {
-                    match failed_navigation {
-                        Some(uri) => web_view.load_uri(&uri),
-                        None => web_view.reload(),
-                    }
+                if let (Some(web_view), Some(uri)) = (self.webview.as_ref(), failed_navigation) {
+                    web_view.load_uri(&uri);
                 }
                 Outcome::Continue
             }
@@ -698,6 +697,7 @@ impl Session {
         let rejected_navigation = self.rejected_navigation.clone();
         let released_tls_failure = self.released_tls_failure.clone();
         let certificate_retries = self.certificate_retries.clone();
+        let navigation = self.navigation.clone();
         let allow_invalid_certificates = self.args.allow_invalid_certificates;
         web_view.connect_load_failed_with_tls_errors(
             move |web_view, failing_uri, certificate, flags| {
@@ -736,7 +736,7 @@ impl Session {
                         // the page is loaded again once the exception is in
                         // place.
                         released_tls_failure.set(true);
-                        retry_after_exception(web_view, failing_uri);
+                        retry_after_exception(web_view, failing_uri, navigation.clone());
                         // Handled: no `load-failed` is emitted for this
                         // attempt, so it cannot be reported as a failure.
                         true
@@ -974,10 +974,15 @@ fn challenge_targets(request: &AuthenticationRequest) -> Vec<String> {
 /// Loads `uri` again once the current signal emission returns, so a granted
 /// certificate exception applies to a fresh navigation rather than a
 /// re-entrant one.
-fn retry_after_exception(web_view: &WebView, uri: &str) {
+fn retry_after_exception(web_view: &WebView, uri: &str, navigation: Rc<Cell<u64>>) {
+    let attempt = navigation.get();
     let uri = uri.to_string();
     let web_view = web_view.clone();
-    glib::idle_add_local_once(move || web_view.load_uri(&uri));
+    glib::idle_add_local_once(move || {
+        if navigation.get() == attempt {
+            web_view.load_uri(&uri);
+        }
+    });
 }
 
 /// Whether the engine reported a server certificate the trust store rejects.
