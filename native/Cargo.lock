@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-browser-helper"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -2898,6 +2898,7 @@ dependencies = [
  "glib",
  "gtk",
  "nyaterm-native-protocol",
+ "rustls",
  "sha2 0.11.1",
  "url",
  "webkit2gtk",
