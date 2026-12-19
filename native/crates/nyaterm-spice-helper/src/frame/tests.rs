@@ -61,6 +61,61 @@ fn negative_stride_surface_has_the_same_logical_orientation() {
 }
 
 #[test]
+fn negative_stride_uses_the_absolute_stride_without_reading_padding_as_pixels() {
+    let layout = SurfaceLayout {
+        width: 1,
+        height: 2,
+        stride: -8,
+        format: SurfaceFormat::Xrgb32,
+    };
+    let source = [4, 5, 6, 0, 99, 99, 99, 99, 1, 2, 3, 0, 88, 88, 88, 88];
+    assert_eq!(
+        pixels(
+            layout
+                .bitmap(
+                    &source,
+                    DirtyRect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 2,
+                    },
+                    0,
+                )
+                .unwrap(),
+        ),
+        [1, 2, 3, 255, 4, 5, 6, 255]
+    );
+}
+
+#[test]
+fn argb32_preserves_alpha_in_dirty_uploads() {
+    let layout = SurfaceLayout {
+        width: 2,
+        height: 1,
+        stride: 8,
+        format: SurfaceFormat::Argb32,
+    };
+    assert_eq!(
+        pixels(
+            layout
+                .bitmap(
+                    &[1, 2, 3, 0x40, 4, 5, 6, 0x80],
+                    DirtyRect {
+                        x: 0,
+                        y: 0,
+                        width: 2,
+                        height: 1,
+                    },
+                    0,
+                )
+                .unwrap(),
+        ),
+        [1, 2, 3, 0x40, 4, 5, 6, 0x80]
+    );
+}
+
+#[test]
 fn rgb555_and_rgb565_convert_full_intensity_channels_correctly() {
     for (format, values) in [
         (SurfaceFormat::Rgb555, [0x7c00u16, 0x03e0, 0x001f]),
@@ -221,4 +276,15 @@ fn too_small_output_budget_keeps_pending_damage() {
     tracker.mark_full();
     assert_eq!(tracker.take_chunk(399), Err(SurfaceError::ChunkBudget));
     assert!(!tracker.is_empty());
+}
+
+#[test]
+fn chunking_preserves_all_rows_in_order() {
+    let mut tracker = DamageTracker::new(4, 4).unwrap();
+    tracker.mark_full();
+    let mut rows = Vec::new();
+    while let Some(rect) = tracker.take_chunk(4 * 4 * 2).unwrap() {
+        rows.push((rect.y, rect.height));
+    }
+    assert_eq!(rows, [(0, 2), (2, 2)]);
 }

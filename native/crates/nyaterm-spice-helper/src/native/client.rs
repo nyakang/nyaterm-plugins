@@ -554,6 +554,12 @@ unsafe extern "C" fn channel_new(_session: Object, channel: Object, data: Object
             1 => {
                 cb.state.borrow_mut().main = channel;
                 agent::attach_signals(cb, channel);
+                // Publish the initial mouse mode and guest-agent capabilities
+                // before the desktop can send input. Without this initial
+                // snapshot, a relative-mode session can briefly be treated as
+                // if its default mode were authoritative while the channel is
+                // still being created.
+                agent::publish_initial_capabilities(cb, channel);
             }
             2 => {
                 attach!(cb, channel, c"display-primary-create", primary_create);

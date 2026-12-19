@@ -177,6 +177,14 @@ impl NativeClient<'_> {
 }
 
 pub(super) fn publish_capabilities(cb: &Callbacks, channel: Object) {
+    publish_capabilities_inner(cb, channel, false);
+}
+
+pub(super) fn publish_initial_capabilities(cb: &Callbacks, channel: Object) {
+    publish_capabilities_inner(cb, channel, true);
+}
+
+fn publish_capabilities_inner(cb: &Callbacks, channel: Object, force: bool) {
     let agent_connected = cb.integer(channel, c"agent-connected") != 0;
     let has = |cap| {
         agent_connected
@@ -204,7 +212,7 @@ pub(super) fn publish_capabilities(cb: &Callbacks, channel: Object) {
             state.agent.local_offer = false;
             state.agent.receive = ClipboardReceive::default();
         }
-        let changed = state.agent.capabilities != capabilities;
+        let changed = force || state.agent.capabilities != capabilities;
         state.agent.capabilities = capabilities.clone();
         changed
     };
