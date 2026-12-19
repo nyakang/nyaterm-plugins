@@ -43,7 +43,7 @@ use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, FrameError, PROTOCOL_VERSION, PhysicalRect,
 };
 
-use crate::accelerator::application_accelerator;
+use crate::accelerator::AcceleratorPolicy;
 use crate::args::Args;
 use crate::certificate::{TlsFailure, TlsPortPolicy, classify_tls_failure, fingerprint};
 use crate::credentials::Credentials;
@@ -172,10 +172,13 @@ fn read_commands(sender: async_channel::Sender<BrowserCommand>) {
 }
 
 /// The X11 side of the embedding: one connection, the reparented webview
-/// window, and the two operations GTK cannot express itself.
+/// window, and the operations GTK cannot express itself.
 struct X11Embed {
     conn: x11rb::rust_connection::RustConnection,
     window: u32,
+    /// The application window this page was embedded into, which is where the
+    /// keyboard belongs whenever the page is not in front.
+    parent: u32,
 }
 
 impl X11Embed {
@@ -198,6 +201,43 @@ impl X11Embed {
         let _ = self
             .conn
             .set_input_focus(InputFocus::PARENT, self.window, CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+
+    /// Hands the X input focus back to the application window.
+    ///
+    /// Hiding the page does not move the focus out of it: the webview is a
+    /// window of its own, so the application behind it keeps receiving nothing
+    /// until the focus is set explicitly.
+    fn blur(&self) {
+        // IPC may race a switch to another native pane or application. GTK
+        // can focus an input proxy below the embedded top-level window.
+        let Some(mut focused) = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+        else {
+            return;
+        };
+        while focused != self.window {
+            if focused <= 1 || focused == self.parent {
+                return;
+            }
+            let Some(tree) = self
+                .conn
+                .query_tree(focused)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            else {
+                return;
+            };
+            focused = tree.parent;
+        }
+        let _ = self
+            .conn
+            .set_input_focus(InputFocus::PARENT, self.parent, CURRENT_TIME);
         let _ = self.conn.flush();
     }
 }
@@ -230,6 +270,9 @@ struct Session {
     /// The saved connection origin, set by `Initialize`.
     origin: Rc<RefCell<Option<Origin>>>,
     navigation: Rc<Cell<u64>>,
+    /// Application-owned shortcuts while the page has focus; replaced from the
+    /// application's resolved keymap via `SetAccelerators`.
+    accelerators: AcceleratorPolicy,
     visible: bool,
     bounds: PhysicalRect,
 }
@@ -275,7 +318,11 @@ impl Session {
                 .map_err(|error| format!("cannot embed the webview window: {error}"))?;
             conn.flush()
                 .map_err(|error| format!("cannot embed the webview window: {error}"))?;
-            Some(X11Embed { conn, window: xid })
+            Some(X11Embed {
+                conn,
+                window: xid,
+                parent,
+            })
         };
 
         Ok(Self {
@@ -294,6 +341,7 @@ impl Session {
             tls_ports: Rc::new(RefCell::new(TlsPortPolicy::default())),
             origin: Rc::new(RefCell::new(None)),
             navigation: Rc::new(Cell::new(0)),
+            accelerators: AcceleratorPolicy::default(),
             visible: false,
             bounds: FALLBACK_BOUNDS,
         })
@@ -406,11 +454,28 @@ impl Session {
             }
             BrowserCommand::Focus => {
                 if let Some(x11) = self.x11.as_ref() {
+                    // GTK maps the window on a separate connection. Finish the map
+                    // before XSetInputFocus, even for back-to-back Show and Focus.
+                    self.window.display().sync();
                     x11.focus();
                 }
                 if let Some(web_view) = self.webview.as_ref() {
                     web_view.grab_focus();
                 }
+                Outcome::Continue
+            }
+            BrowserCommand::Blur => {
+                // The page owns the keyboard in a window of its own, so leaving
+                // it has to move the X input focus back to the embedding
+                // application. A standalone run (no parent) has nothing to
+                // return it to and is left as it is.
+                if let Some(x11) = self.x11.as_ref() {
+                    x11.blur();
+                }
+                Outcome::Continue
+            }
+            BrowserCommand::SetAccelerators { keys } => {
+                self.accelerators.replace(keys);
                 Outcome::Continue
             }
             BrowserCommand::Ping { seq } => {
@@ -489,6 +554,8 @@ impl Session {
             scale_milli,
             capabilities: vec![
                 nyaterm_native_protocol::browser::capability::CERTIFICATE_EXCEPTION.into(),
+                nyaterm_native_protocol::browser::capability::FOCUS_RELEASE.into(),
+                nyaterm_native_protocol::browser::capability::ACCELERATOR_POLICY.into(),
             ],
         });
         self.report_navigation(&url)
@@ -768,15 +835,24 @@ impl Session {
     /// Forwards the combinations the application owns while a page has focus.
     fn attach_accelerator_keys(&self, web_view: &WebView) {
         let emit = self.emit.clone();
+        let accelerators = self.accelerators.clone();
         web_view.connect_key_press_event(move |_web_view, event| {
-            let key = match event.keyval() {
-                k if k == gdk::keys::constants::Tab || k == gdk::keys::constants::ISO_Left_Tab => {
-                    0x09
-                }
-                k if k == gdk::keys::constants::w || k == gdk::keys::constants::W => 0x57,
-                _ => return glib::Propagation::Proceed,
+            // GDK names the symbol without the `GDK_KEY_` prefix, in the letter
+            // case the modifiers imply, which is what the shared table expects.
+            let Some(name) = event.keyval().name() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(key) = nyaterm_native_protocol::browser::vk_for_key_name(name.as_str()) else {
+                return glib::Propagation::Proceed;
             };
             let state = event.state();
+            if state.intersects(
+                gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK
+                    | gdk::ModifierType::MOD4_MASK,
+            ) {
+                return glib::Propagation::Proceed;
+            }
             let mut modifiers = 0;
             if state.contains(gdk::ModifierType::CONTROL_MASK) {
                 modifiers |= nyaterm_native_protocol::browser::modifier::CTRL;
@@ -787,7 +863,7 @@ impl Session {
             if state.contains(gdk::ModifierType::MOD1_MASK) {
                 modifiers |= nyaterm_native_protocol::browser::modifier::ALT;
             }
-            if !application_accelerator(key, modifiers) {
+            if !accelerators.owns(key, modifiers) {
                 return glib::Propagation::Proceed;
             }
             // Taken, so the page never sees it: a console page would

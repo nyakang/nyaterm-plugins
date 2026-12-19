@@ -1,12 +1,12 @@
 #![cfg(target_os = "linux")]
 mod support;
 use nyaterm_native_protocol::browser::{
-    BrowserCommand, BrowserEvent, PROTOCOL_VERSION, PhysicalRect,
+    BrowserCommand, BrowserEvent, PROTOCOL_VERSION, PhysicalRect, capability,
 };
 use std::path::Path;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, MapState, WindowClass};
+use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, InputFocus, MapState, WindowClass};
 
 #[test]
 fn x11_child_obeys_visibility_bounds_and_focus() {
@@ -45,10 +45,11 @@ fn x11_child_obeys_visibility_bounds_and_focus() {
         })
         .unwrap();
     wait(|| {
-        helper
-            .drain_events()
-            .iter()
-            .any(|event| matches!(event, BrowserEvent::Ready { .. }))
+        helper.drain_events().iter().any(|event| {
+            matches!(event, BrowserEvent::Ready { capabilities, .. }
+                if capabilities.iter().any(|name| name == capability::FOCUS_RELEASE)
+                && capabilities.iter().any(|name| name == capability::ACCELERATOR_POLICY))
+        })
     });
     let children = conn.query_tree(parent).unwrap().reply().unwrap().children;
     assert_eq!(children.len(), 1);
@@ -96,11 +97,38 @@ fn x11_child_obeys_visibility_bounds_and_focus() {
             .map_state
             == MapState::UNMAPPED
     });
+    // Quick switch restores visibility and focus in one command batch.
+    helper
+        .send(BrowserCommand::SetVisible { visible: true })
+        .unwrap();
+    helper.send(BrowserCommand::Focus).unwrap();
+    wait(|| conn.get_input_focus().unwrap().reply().unwrap().focus == child);
+    helper.send(BrowserCommand::Blur).unwrap();
+    wait(|| conn.get_input_focus().unwrap().reply().unwrap().focus == parent);
+
+    // A late release from an old pane must leave the new focus alone.
+    conn.set_input_focus(InputFocus::PARENT, screen.root, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    helper.send(BrowserCommand::Blur).unwrap();
+    helper.send(BrowserCommand::Ping { seq: 42 }).unwrap();
+    wait(|| {
+        helper
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, BrowserEvent::Pong { seq: 42 }))
+    });
+    assert_eq!(
+        conn.get_input_focus().unwrap().reply().unwrap().focus,
+        screen.root
+    );
     helper.send(BrowserCommand::Shutdown).unwrap();
     wait(|| !helper.poll_exit());
     conn.destroy_window(parent).unwrap().check().unwrap();
 }
 
+#[track_caller]
 fn wait(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !condition() {

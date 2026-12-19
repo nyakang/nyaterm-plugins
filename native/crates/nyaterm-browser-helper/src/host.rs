@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nyaterm_native_protocol::browser::{
-    BrowserCommand, BrowserEvent, FrameError, PROTOCOL_VERSION, PhysicalRect, read_frame,
+    BrowserCommand, BrowserEvent, FrameError, PROTOCOL_VERSION, PhysicalRect, capability,
+    read_frame,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -370,6 +371,19 @@ impl Session {
                 }
                 Outcome::Continue
             }
+            BrowserCommand::Blur => {
+                if let (Some(view), Some(container)) = (self.view.as_ref(), self.container.as_ref())
+                {
+                    view.blur(container.hwnd(), self.parent_window());
+                }
+                Outcome::Continue
+            }
+            BrowserCommand::SetAccelerators { keys } => {
+                if let Some(view) = self.view.as_ref() {
+                    view.set_accelerators(keys);
+                }
+                Outcome::Continue
+            }
             BrowserCommand::Ping { seq } => {
                 self.emit.send(BrowserEvent::Pong { seq });
                 Outcome::Continue
@@ -405,9 +419,7 @@ impl Session {
             view.set_visible(true);
             return self.report_navigation(&url);
         }
-        let parent = HWND(std::ptr::with_exposed_provenance_mut(
-            self.args.parent as usize,
-        ));
+        let parent = self.parent_window();
         let container = match Container::create(parent, rect, &self.args.label) {
             Ok(container) => container,
             Err(message) => return self.fail("host_window", message),
@@ -447,9 +459,13 @@ impl Session {
             scale_milli,
             // WebView2 already scopes exceptions to the presented certificate
             // and the saved origin, so the capability is the same one Linux
-            // reports.
+            // reports. The application only sends `Blur` to a host that
+            // advertises FOCUS_RELEASE, because an older host fails on a
+            // command it does not know.
             capabilities: vec![
-                nyaterm_native_protocol::browser::capability::CERTIFICATE_EXCEPTION.into(),
+                capability::CERTIFICATE_EXCEPTION.into(),
+                capability::FOCUS_RELEASE.into(),
+                capability::ACCELERATOR_POLICY.into(),
             ],
         });
         self.report_navigation(&url)
@@ -471,6 +487,13 @@ impl Session {
                 "a navigation arrived before the webview existed".to_string(),
             ),
         }
+    }
+
+    /// The application's window, taken from argv when the helper was spawned.
+    fn parent_window(&self) -> HWND {
+        HWND(std::ptr::with_exposed_provenance_mut(
+            self.args.parent as usize,
+        ))
     }
 
     fn fail(&self, code: &str, message: String) -> Outcome {
