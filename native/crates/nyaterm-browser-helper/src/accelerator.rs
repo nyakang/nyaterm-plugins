@@ -38,6 +38,10 @@ pub fn builtin_accelerators() -> Vec<Accelerator> {
             key: 0x57,
             modifiers: CTRL,
         },
+        Accelerator {
+            key: 0x57,
+            modifiers: CTRL | SHIFT,
+        },
     ]
 }
 
@@ -95,6 +99,7 @@ mod tests {
         assert!(policy.owns(0x09, CTRL));
         assert!(policy.owns(0x09, CTRL | SHIFT));
         assert!(policy.owns(0x57, CTRL));
+        assert!(policy.owns(0x57, CTRL | SHIFT));
         assert!(!policy.owns(0x41, CTRL), "Ctrl+A stays with the page");
         assert!(!policy.owns(0x52, CTRL), "Ctrl+R reloads the page");
         assert!(!policy.owns(0x57, CTRL | ALT));

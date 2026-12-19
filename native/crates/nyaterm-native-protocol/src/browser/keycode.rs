@@ -56,17 +56,17 @@ pub fn vk_for_key_name(name: &str) -> Option<u32> {
         "9" => Some(0x39),
 
         // OEM punctuation. GPUI and GDK names are listed together.
-        "comma" => Some(0xBC),
-        "period" | "dot" => Some(0xBE),
-        "slash" => Some(0xBF),
-        "semicolon" => Some(0xBA),
-        "quote" | "apostrophe" => Some(0xDE),
-        "bracketleft" => Some(0xDB),
-        "bracketright" => Some(0xDD),
-        "backslash" => Some(0xDC),
-        "minus" => Some(0xBD),
-        "equal" => Some(0xBB),
-        "backquote" | "grave" | "quoteleft" => Some(0xC0),
+        "comma" | "," => Some(0xBC),
+        "period" | "." | "dot" => Some(0xBE),
+        "slash" | "/" => Some(0xBF),
+        "semicolon" | ";" => Some(0xBA),
+        "quote" | "'" | "apostrophe" => Some(0xDE),
+        "bracketleft" | "[" => Some(0xDB),
+        "bracketright" | "]" => Some(0xDD),
+        "backslash" | "\\" => Some(0xDC),
+        "minus" | "-" => Some(0xBD),
+        "equal" | "=" | "plus" => Some(0xBB),
+        "backquote" | "`" | "grave" | "quoteleft" => Some(0xC0),
 
         // Named keys, with GDK aliases where they differ from GPUI.
         "tab" | "iso_left_tab" => Some(0x09),
@@ -122,6 +122,19 @@ mod tests {
         assert_eq!(vk_for_key_name("ISO_Left_Tab"), Some(0x09));
         assert_eq!(vk_for_key_name("grave"), Some(0xC0));
         assert_eq!(vk_for_key_name("Left"), Some(0x25));
+    }
+
+    #[test]
+    fn printable_punctuation_matches_named_keys() {
+        for (key, name) in [
+            (",", "comma"),
+            ("=", "equal"),
+            ("-", "minus"),
+            ("`", "grave"),
+            ("plus", "equal"),
+        ] {
+            assert_eq!(vk_for_key_name(key), vk_for_key_name(name));
+        }
     }
 
     #[test]
