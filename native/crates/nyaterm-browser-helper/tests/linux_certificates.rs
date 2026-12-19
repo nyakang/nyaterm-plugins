@@ -224,6 +224,10 @@ impl Probe {
             if self.events.iter().any(&mut predicate) {
                 return true;
             }
+            assert!(
+                !self.helper.is_closed(),
+                "helper exited while waiting for a certificate test event"
+            );
             if Instant::now() >= deadline {
                 return false;
             }
@@ -349,28 +353,46 @@ fn the_connection_switch_releases_its_saved_origin() {
 #[test]
 fn another_host_stays_rejected_with_the_connection_switch() {
     let saved = certificate_server("127.0.0.1", |_| page());
-    let other = certificate_server("127.0.0.2", |_| page());
+    // Both names are in the certificate SAN. Isolate the host exception
+    // from hostname mismatch errors, keeping separate request counters.
+    let other = certificate_server("localhost", |_| page());
     let mut probe = Probe::spawn("cert-other-host", true);
     probe.initialize(&saved.url, &saved.url);
     assert!(
-        probe.wait_for(LOAD_TIMEOUT, |event| matches!(
-            event,
-            BrowserEvent::LoadingFinished { success: true, .. }
-        )),
+        probe.wait_for(LOAD_TIMEOUT, |event| loaded_page(event, &saved.url)),
         "the saved origin must load first"
     );
+    assert!(saved.requests() > 0);
+    probe.events.clear();
     probe.send(BrowserCommand::Navigate {
         url: other.url.clone(),
     });
-    assert!(
-        probe.wait_for(Duration::from_secs(30), |event| matches!(
+    let finished = probe.wait_for(LOAD_TIMEOUT, |event| {
+        matches!(
             event,
-            BrowserEvent::CertificateRejected { origin, .. } if origin == &other.url
-        )),
-        "another host must still be rejected"
-    );
+            BrowserEvent::LoadingFinished { url, .. }
+                if url.trim_end_matches('/') == other.url
+        )
+    });
+    assert_eq!(other.requests(), 0, "the other host received HTTP traffic");
     assert!(!probe.loaded_successfully(&other.url));
-    assert_eq!(other.requests(), 0);
+    let rejected = probe.events.iter().any(|event| {
+        matches!(
+            event,
+            BrowserEvent::CertificateRejected { origin, fingerprint }
+                if origin == &other.url && fingerprint == CERTIFICATE_SHA256
+        )
+    });
+    assert!(
+        finished && rejected,
+        "expected TLS rejection and failed load: finished={finished}, rejected={rejected}, saved_requests={}, other_requests={}, blocked={}",
+        saved.requests(),
+        other.requests(),
+        probe
+            .events
+            .iter()
+            .any(|event| matches!(event, BrowserEvent::ActionBlocked { .. }))
+    );
 }
 
 #[test]

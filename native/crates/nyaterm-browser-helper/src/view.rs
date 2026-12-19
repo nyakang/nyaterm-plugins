@@ -170,6 +170,10 @@ impl View {
         // A new secret deserves a fresh attempt budget, otherwise a user who
         // corrects a password would be refused by the counter from the previous
         // one.
+        self.reset_auth_attempts();
+    }
+
+    fn reset_auth_attempts(&self) {
         if let Ok(mut attempts) = self.auth_attempts.lock() {
             *attempts = 0;
         }
@@ -347,23 +351,27 @@ impl View {
         if !self.tls_ports.borrow_mut().admit(url) {
             return Err(TLS_PORT_BLOCKED.into());
         }
+        self.reset_auth_attempts();
         unsafe { self.webview.Navigate(&HSTRING::from(url)) }
             .map_err(|error| format!("cannot navigate to {}: {error}", diagnostic_origin(url)))
     }
 
     pub fn go_back(&self) {
+        self.reset_auth_attempts();
         unsafe {
             let _ = self.webview.GoBack();
         }
     }
 
     pub fn go_forward(&self) {
+        self.reset_auth_attempts();
         unsafe {
             let _ = self.webview.GoForward();
         }
     }
 
     pub fn reload(&self) {
+        self.reset_auth_attempts();
         unsafe {
             let _ = self.webview.Reload();
         }
@@ -803,10 +811,6 @@ impl View {
 
         let mut token = 0;
         let starting_emit = emit.clone();
-        // A navigation starts a new attempt budget: the counter only exists to
-        // stop an answer loop inside one page load, not to lock a user out of a
-        // page they navigate back to.
-        let starting_attempts = Arc::clone(&self.auth_attempts);
         let tls_ports = self.tls_ports.clone();
         let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else {
@@ -823,9 +827,6 @@ impl View {
                 })
                 .map(take_pwstr)
                 .unwrap_or_default();
-            if let Ok(mut attempts) = starting_attempts.lock() {
-                *attempts = 0;
-            }
             if Origin::parse(&url).is_none() {
                 unsafe {
                     args.SetCancel(true)?;
@@ -851,6 +852,10 @@ impl View {
             .map_err(|error| format!("cannot observe navigation: {error}"))?;
 
         let mut token = 0;
+        // WebView2 can complete a 401 navigation before asking for credentials,
+        // then start a new navigation for the retry. Keep the budget across
+        // those events until success or an explicit host navigation.
+        let finished_attempts = Arc::clone(&self.auth_attempts);
         let finished_emit = emit.clone();
         let suspension_activity = self.suspension.activity_handle();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
@@ -878,6 +883,9 @@ impl View {
                 }
                 None => (false, None),
             };
+            if success && let Ok(mut attempts) = finished_attempts.lock() {
+                *attempts = 0;
+            }
             finished_emit.send(BrowserEvent::LoadingFinished {
                 url,
                 navigation,
