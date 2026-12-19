@@ -65,6 +65,8 @@ jobs:
       HOST_VERSION: ${{ inputs.host_version || '>=2.0.9, <3' }}
       GDK_BACKEND: x11
       LIBGL_ALWAYS_SOFTWARE: '1'
+      # Xvfb has no hardware buffer sharing. Keep WebKit on software rendering.
+      WEBKIT_DISABLE_DMABUF_RENDERER: '1'
       # GitHub job containers run as root; this is confined to the test runner.
       WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: '1'
     defaults:
