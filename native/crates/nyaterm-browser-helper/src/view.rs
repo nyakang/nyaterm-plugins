@@ -33,7 +33,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo, GetWindowThreadProcessId, IsChild,
+};
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
 use crate::accelerator::AcceleratorPolicy;
@@ -452,8 +454,22 @@ impl View {
     /// looks focused. `SetFocus` only accepts a window that belongs to the
     /// calling thread, and the application window belongs to another process, so
     /// the two input queues are attached for the duration of the call.
-    pub fn blur(&self, parent: HWND) {
+    pub fn blur(&self, container: HWND, parent: HWND) {
         unsafe {
+            // Focus may already belong to a different pane by the time IPC
+            // arrives. WebView2 can focus a descendant in another process,
+            // so inspect the foreground queue before attaching input threads.
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(0, &mut info).is_ok()
+                && !info.hwndFocus.0.is_null()
+                && info.hwndFocus != container
+                && !IsChild(container, info.hwndFocus).as_bool()
+            {
+                return;
+            }
             let root = GetAncestor(parent, GA_ROOT);
             let target = if root.0.is_null() { parent } else { root };
             let own = GetCurrentThreadId();

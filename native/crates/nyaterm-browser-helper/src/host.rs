@@ -372,8 +372,9 @@ impl Session {
                 Outcome::Continue
             }
             BrowserCommand::Blur => {
-                if let Some(view) = self.view.as_ref() {
-                    view.blur(self.parent_window());
+                if let (Some(view), Some(container)) = (self.view.as_ref(), self.container.as_ref())
+                {
+                    view.blur(container.hwnd(), self.parent_window());
                 }
                 Outcome::Continue
             }

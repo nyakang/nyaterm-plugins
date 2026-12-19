@@ -210,6 +210,31 @@ impl X11Embed {
     /// window of its own, so the application behind it keeps receiving nothing
     /// until the focus is set explicitly.
     fn blur(&self) {
+        // IPC may race a switch to another native pane or application. GTK
+        // can focus an input proxy below the embedded top-level window.
+        let Some(mut focused) = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+        else {
+            return;
+        };
+        while focused != self.window {
+            if focused <= 1 || focused == self.parent {
+                return;
+            }
+            let Some(tree) = self
+                .conn
+                .query_tree(focused)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            else {
+                return;
+            };
+            focused = tree.parent;
+        }
         let _ = self
             .conn
             .set_input_focus(InputFocus::PARENT, self.parent, CURRENT_TIME);
@@ -429,6 +454,9 @@ impl Session {
             }
             BrowserCommand::Focus => {
                 if let Some(x11) = self.x11.as_ref() {
+                    // GTK maps the window on a separate connection. Finish the map
+                    // before XSetInputFocus, even for back-to-back Show and Focus.
+                    self.window.display().sync();
                     x11.focus();
                 }
                 if let Some(web_view) = self.webview.as_ref() {
@@ -818,6 +846,13 @@ impl Session {
                 return glib::Propagation::Proceed;
             };
             let state = event.state();
+            if state.intersects(
+                gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK
+                    | gdk::ModifierType::MOD4_MASK,
+            ) {
+                return glib::Propagation::Proceed;
+            }
             let mut modifiers = 0;
             if state.contains(gdk::ModifierType::CONTROL_MASK) {
                 modifiers |= nyaterm_native_protocol::browser::modifier::CTRL;
