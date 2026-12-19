@@ -10,6 +10,38 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+fn read_headers(mut stream: impl Read) -> Option<String> {
+    let mut bytes = [0u8; 8192];
+    let mut used = 0;
+    while used < bytes.len() {
+        let count = stream.read(&mut bytes[used..]).ok()?;
+        if count == 0 {
+            break;
+        }
+        used += count;
+        if let Some(end) = bytes[..used]
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+        {
+            return Some(String::from_utf8_lossy(&bytes[..end]).into_owned());
+        }
+    }
+    None
+}
+
+#[test]
+fn headers_can_span_reads_but_must_be_complete() {
+    let first = &b"GET / HTTP/1.1\r\nAuthoriz"[..];
+    let last = &b"ation: test\r\n\r\n"[..];
+    assert!(read_headers(first).is_none());
+    assert!(
+        read_headers(first.chain(last))
+            .unwrap()
+            .ends_with("Authorization: test")
+    );
+    assert!(read_headers(&[b'x'; 8192][..]).is_none());
+}
+
 fn server(reply: impl Fn(&str) -> String + Send + 'static) -> (String, support::Server) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -25,9 +57,8 @@ fn server(reply: impl Fn(&str) -> String + Send + 'static) -> (String, support::
                 stream
                     .set_write_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
-                let mut bytes = [0u8; 8192];
-                if let Ok(count) = stream.read(&mut bytes) {
-                    let response = reply(&String::from_utf8_lossy(&bytes[..count]));
+                if let Some(headers) = read_headers(&mut stream) {
+                    let response = reply(&headers);
                     let _ = stream.write_all(response.as_bytes());
                 }
             } else {
@@ -143,21 +174,61 @@ fn rejected_password_has_a_bounded_retry_budget() {
         .send(BrowserCommand::Initialize {
             protocol: PROTOCOL_VERSION,
             origin_url: url.clone(),
-            url,
+            url: url.clone(),
             rect: PhysicalRect::new(0, 0, 640, 480),
             scale_milli: 1000,
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
+    // WebView2 can finish the initial 401 before asking for credentials.
+    // Track the target through retries and keep observing after completion
+    // so shutting down the helper cannot hide an extra authenticated request.
+    let mut navigation = None;
     let mut finished = false;
-    while Instant::now() < deadline && !finished {
-        finished = helper
-            .drain_events()
-            .iter()
-            .any(|event| matches!(event, BrowserEvent::LoadingFinished { .. }));
+    let mut last_count = 0;
+    let mut last_activity = Instant::now();
+    let mut settled = false;
+    while Instant::now() < deadline {
+        for event in helper.drain_events() {
+            match event {
+                BrowserEvent::Fatal { .. } => panic!("helper startup failed"),
+                BrowserEvent::LoadingStarted {
+                    url: target,
+                    navigation: id,
+                } if target == url => {
+                    navigation = Some(id);
+                    finished = false;
+                }
+                BrowserEvent::LoadingFinished { navigation: id, .. } if Some(id) == navigation => {
+                    finished = true;
+                }
+                _ => continue,
+            }
+            last_activity = Instant::now();
+        }
+        assert!(!helper.is_closed(), "helper exited during authentication");
+        let count = attempts.load(Ordering::SeqCst);
+        if count > 2 {
+            break;
+        }
+        if count != last_count {
+            last_count = count;
+            last_activity = Instant::now();
+        }
+        if finished && count > 0 && last_activity.elapsed() >= Duration::from_millis(750) {
+            settled = true;
+            break;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     helper.shutdown();
-    assert!(finished);
-    assert!((1..=2).contains(&attempts.load(Ordering::SeqCst)));
+    let count = attempts.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&count),
+        "expected 1–2 authenticated requests, got {count}"
+    );
+    assert!(
+        settled,
+        "authentication did not settle: navigation={navigation:?}, finished={finished}, attempts={count}"
+    );
 }
