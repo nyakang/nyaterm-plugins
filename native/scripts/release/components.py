@@ -18,7 +18,7 @@ except ModuleNotFoundError:
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-IDS = ("android", "rdp", "vnc", "spice", "x11")
+IDS = ("android", "rdp", "vnc", "spice", "x11", "browser", "mtp")
 PLATFORMS = {
     ("x86_64-pc-windows-msvc", "windows-msvc"),
     ("aarch64-pc-windows-msvc", "windows-msvc"),
@@ -27,6 +27,8 @@ PLATFORMS = {
     ("x86_64-unknown-linux-gnu", "glibc-2.35"),
     ("aarch64-unknown-linux-gnu", "glibc-2.35"),
     ("x86_64-unknown-linux-gnu", "glibc-2.31"),
+    ("x86_64-unknown-linux-musl", "musl"),
+    ("aarch64-unknown-linux-musl", "musl"),
 }
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_PAYLOAD = 1024 * 1024 * 1024
@@ -34,8 +36,25 @@ PUBLIC_KEY = Path(__file__).with_name("updater-public-key.txt")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
+def component_version(component: str) -> str:
+    manifest = ROOT / f"crates/nyaterm-{component}-helper/Cargo.toml"
+    version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+    if not VERSION.fullmatch(version):
+        raise ValueError("invalid component version")
+    return version
+
+
 def component_platforms(component):
-    return {("x86_64-pc-windows-msvc", "windows-msvc")} if component == "x11" else PLATFORMS
+    # This is the required publication matrix, not every architecture the
+    # manifest format can describe. Keep it aligned with native-components.yml.
+    if component == "browser":
+        return {(target, runtime) for target, runtime in PLATFORMS if "windows" in target or runtime == "glibc-2.35"}
+    if component == "x11":
+        return {("x86_64-pc-windows-msvc", "windows-msvc")}
+    # SPICE bundles glibc libraries and Android bundles a glibc adb. The musl
+    # build currently produces only x86_64 RDP/VNC packages.
+    return {(target, runtime) for target, runtime in PLATFORMS
+            if runtime != "musl" or (component in {"rdp", "vnc"} and target == "x86_64-unknown-linux-musl")}
 
 
 def digest(data: bytes) -> str:
@@ -44,8 +63,8 @@ def digest(data: bytes) -> str:
 
 def ipc_version(component: str) -> int:
     source = ROOT / "crates/nyaterm-native-protocol/src"
-    path = source / ({"android": "android/ipc.rs", "spice": "spice/protocol.rs", "x11": "x11.rs"}.get(component, "protocol.rs"))
-    name = "X11_PROTOCOL_VERSION" if component == "x11" else "SPICE_PROTOCOL_VERSION" if component == "spice" else "VNC_PROTOCOL_VERSION" if component == "vnc" else "PROTOCOL_VERSION"
+    path = source / ({"android": "android/ipc.rs", "spice": "spice/protocol.rs", "x11": "x11.rs", "browser": "browser/mod.rs", "mtp": "mtp.rs"}.get(component, "protocol.rs"))
+    name = "MTP_PROTOCOL_VERSION" if component == "mtp" else "X11_PROTOCOL_VERSION" if component == "x11" else "SPICE_PROTOCOL_VERSION" if component == "spice" else "VNC_PROTOCOL_VERSION" if component == "vnc" else "PROTOCOL_VERSION"
     return int(re.search(rf"pub const {name}: u(?:16|32) = ([0-9]+);", path.read_text(encoding="utf-8"))[1])
 
 
@@ -59,7 +78,7 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("invalid component platform")
     if manifest["component"] == "x11" and (manifest["target"], manifest["runtime"]) != ("x86_64-pc-windows-msvc", "windows-msvc"):
         raise ValueError("unsupported X11 platform")
-    if (manifest["target"], manifest["runtime"]) not in PLATFORMS:
+    if (manifest["target"], manifest["runtime"]) not in component_platforms(manifest["component"]):
         raise ValueError("unsupported native runtime")
     entry = "nyaterm-" + manifest["component"] + "-helper" + (".exe" if "windows" in manifest["target"] else "")
     if manifest["entry"] != entry or entry not in manifest["files"] or not 1 <= len(manifest["files"]) <= 4096:
@@ -181,14 +200,25 @@ def verify_binaries(directory: Path, target: str, runtime: str) -> None:
         elif data[:4] == b"\x7fELF":
             if "linux" not in target or elf_machine(data) != (183 if arm else 62):
                 raise ValueError("component ELF architecture mismatch")
+            if runtime == "musl":
+                # static-pie musl helper: no PT_INTERP and no NEEDED entries.
+                out = subprocess.check_output(["readelf", "-lW", "--wide", str(path)], text=True)
+                if "Requesting program interpreter" in out:
+                    raise ValueError("musl component must be fully static (PT_INTERP present)")
+                dyn = subprocess.check_output(["readelf", "-dW", "--wide", str(path)], text=True)
+                if re.search(r"\(NEEDED\)", dyn):
+                    raise ValueError("musl component must not link shared libraries")
             output = subprocess.check_output(["readelf", "--version-info", "--wide", str(path)], text=True)
             needs = output.partition("Version needs section")[2]
             if "GLIBC_PRIVATE" in needs:
                 raise ValueError("component depends on private glibc ABI")
-            floor = tuple(map(int, runtime[len("glibc-"):].split(".")))
-            for value in re.findall(r"Name: GLIBC_([0-9.]+)", needs):
-                if tuple(map(int, value.split("."))) > floor:
-                    raise ValueError("component exceeds its declared glibc baseline")
+            if runtime.startswith("glibc-"):
+                floor = tuple(map(int, runtime[len("glibc-"):].split(".")))
+                for value in re.findall(r"Name: GLIBC_([0-9.]+)", needs):
+                    if tuple(map(int, value.split("."))) > floor:
+                        raise ValueError("component exceeds its declared glibc baseline")
+            elif "GLIBC_" in needs:
+                raise ValueError("musl component must not depend on glibc")
         elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
             if "apple" not in target or macho_cpu_type(data) != (0x100000C if arm else 0x1000007):
                 raise ValueError("component Mach-O architecture mismatch")
@@ -215,7 +245,10 @@ def stage(component: str, target: str, destination: Path) -> None:
     build = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / target / "release"
     shutil.copy2(build / f"nyaterm-{component}-helper{suffix}", destination)
     shutil.copy2(ROOT / "LICENSE", destination)
-    if component == "android":
+    if component == "mtp":
+        import prepare_mtp
+        prepare_mtp.stage(target, destination)
+    elif component == "android":
         import prepare_android
         prepare_android.stage_runtime(prepare_android.STAGING / "adb" / target, prepare_android.STAGING / "ffmpeg" / target, destination)
         prepare_android.write_resource_manifest(destination, target)
@@ -259,6 +292,9 @@ def main() -> None:
         parser.error("component and target are required")
     if args.operation == "test":
         environment = os.environ.copy()
+        if args.component == "mtp":
+            import prepare_mtp
+            environment = prepare_mtp.environment(args.target)
         if args.component == "android":
             import prepare_android
             _, ffmpeg = prepare_android.prepare(args.target)
@@ -279,6 +315,9 @@ def main() -> None:
         return
     if args.operation == "build":
         env = os.environ.copy()
+        if args.component == "mtp":
+            import prepare_mtp
+            env = prepare_mtp.environment(args.target)
         if args.component == "android":
             import prepare_android
             _, ffmpeg = prepare_android.prepare(args.target)
@@ -287,7 +326,7 @@ def main() -> None:
         return
     if not args.runtime or not args.archive:
         parser.error("runtime and archive are required for packaging")
-    version = tomllib.loads((ROOT / f"crates/nyaterm-{args.component}-helper/Cargo.toml").read_text())["package"]["version"]
+    version = component_version(args.component)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with tempfile.TemporaryDirectory(prefix="native-package-") as temporary:
         directory = Path(temporary)

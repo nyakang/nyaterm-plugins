@@ -63,6 +63,24 @@ impl Helper {
             .expect("helper response deadline")
     }
 
+    fn expect_after_capabilities(&self, expected: SpiceControl) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "helper response deadline");
+            let event = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("helper response deadline");
+            // Native runtime discovery can announce capabilities while a
+            // handshake is stalled, independently of Ping/Disconnect replies.
+            if matches!(event, SpiceControl::Capabilities { .. }) {
+                continue;
+            }
+            assert_eq!(event, expected);
+            return;
+        }
+    }
+
     fn hello(&mut self) {
         self.send(SpiceControl::Hello {
             version: SPICE_PROTOCOL_VERSION,
@@ -247,13 +265,10 @@ fn native_connect_stall_still_accepts_ping_and_cancellation() {
     stream.read_exact(&mut magic).unwrap();
     assert_eq!(&magic, b"REDQ");
     helper.send(SpiceControl::Ping { sequence: 99 });
-    assert_eq!(helper.recv(), SpiceControl::Pong { sequence: 99 });
+    helper.expect_after_capabilities(SpiceControl::Pong { sequence: 99 });
     helper.send(SpiceControl::Disconnect);
-    assert_eq!(
-        helper.recv(),
-        SpiceControl::State {
-            state: SpiceSessionState::Disconnected
-        }
-    );
+    helper.expect_after_capabilities(SpiceControl::State {
+        state: SpiceSessionState::Disconnected,
+    });
     assert!(helper.wait().success());
 }

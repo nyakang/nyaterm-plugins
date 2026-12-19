@@ -193,6 +193,84 @@ mod tests {
     use nyaterm_remote_desktop::spice::protocol::{SpiceControl, SpiceErrorKind};
 
     #[test]
+    fn backpressured_final_stripe_cannot_acknowledge_before_its_fifo_pixel_packet() {
+        use crate::driver::queue_frame;
+        use crate::frame::selection::Selection;
+        use nyaterm_remote_desktop::spice::display::{SpiceDisplayId, SpiceMonitor};
+        use nyaterm_remote_desktop::spice::ipc::{decode_control, encode_frame};
+        use nyaterm_remote_desktop::spice::protocol::SpicePresentationTarget;
+        use nyaterm_remote_desktop::{PacketType, PixelFormat, RemoteFrameEvent};
+
+        let frame = || RemoteFrameEvent::Bitmap {
+            epoch: 3,
+            full: true,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: PixelFormat::Bgra8,
+            pixels: vec![0, 0, 0, 255].into(),
+        };
+        let target = SpicePresentationTarget {
+            monitor: SpiceMonitor {
+                id: SpiceDisplayId {
+                    channel: 0,
+                    monitor: 0,
+                },
+                surface: 0,
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            epoch: 3,
+        };
+        let outbox = Outbox::default();
+        for _ in 0..2 {
+            outbox.send(encode_frame(0, frame()).unwrap()).unwrap();
+        }
+        let mut selection = Selection::default();
+        selection.select(9, Some(target.clone()));
+        let (ticket, _) = selection.prepare(4).unwrap().unwrap();
+        assert_eq!(
+            queue_frame(&outbox, 0, frame(), Some(ticket), |_| {
+                panic!("a rejected packet must not acknowledge scanout");
+            }),
+            Err(SpiceErrorKind::ResourceLimit)
+        );
+        assert!(selection.prepare(4).unwrap().is_none());
+        // Model a writer completing one earlier packet while the final stripe
+        // remains outstanding. Retrying must preserve its ticket and ordering.
+        {
+            let mut queue = outbox.queue.lock().unwrap();
+            let completed = queue.packets.pop_front().unwrap();
+            queue.bytes -= completed.encoded_len().unwrap();
+            queue.frames -= 1;
+        }
+        queue_frame(&outbox, 0, frame(), Some(ticket), |ticket| {
+            let (generation, target) = selection.queued(ticket.unwrap()).unwrap();
+            outbox
+                .control(SpiceControl::PresentationTargetReady {
+                    generation,
+                    target: Some(target),
+                })
+                .unwrap();
+        })
+        .unwrap();
+        let queue = outbox.queue.lock().unwrap();
+        assert_eq!(queue.packets.len(), 3);
+        assert_eq!(queue.packets[1].packet_type, PacketType::Frame);
+        assert_eq!(
+            decode_control(&queue.packets[2]).unwrap(),
+            SpiceControl::PresentationTargetReady {
+                generation: 9,
+                target: Some(target),
+            }
+        );
+    }
+
+    #[test]
     fn pixel_packet_is_rejected_without_reading_its_body() {
         let mut header = &[2, 0, 0, 0, 10][..];
         assert!(read_command(&mut header).is_err());

@@ -48,7 +48,9 @@ jobs:
           targets: ${{ matrix.target }}
           toolchain: 1.99.1
       - name: Install packaging modules
-        run: python -m pip install pefile==2024.8.26 zstandard==0.25.0 pyparsing==3.2.5
+        # Ubuntu 22.04's Meson still imports distutils, removed in Python 3.12.
+        # Match the release workflow's Meson in setup-python's environment.
+        run: python -m pip install pefile==2024.8.26 zstandard==0.25.0 pyparsing==3.2.5 meson==1.10.0
       - name: Install native dependencies
         if: runner.os != 'Windows'
         shell: bash

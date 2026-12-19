@@ -1,4 +1,5 @@
 //! Bounded, versioned contracts shared by the application and native helpers.
+pub mod clipboard;
 pub mod protocol;
 pub use protocol::{
     CommittedTextError, CursorPosition, CursorShape, CursorVisibility, MAX_COMMITTED_TEXT_BYTES,
@@ -36,8 +37,9 @@ pub use ipc::{
     CONTROL_PAYLOAD_LIMIT, CURSOR_PAYLOAD_LIMIT, FRAME_PAYLOAD_LIMIT, HEADER_LEN, Packet,
     PacketReader, PacketType, decode_control, decode_cursor_packet, decode_cursor_packet_owned,
     decode_frame_packet, decode_frame_packet_owned, decode_vnc_control, encode_control,
-    encode_cursor_packet, encode_frame_packet, encode_frame_packet_owned, encode_vnc_control,
-    read_packet, read_packet_budgeted, read_packet_inner, write_packet, write_packet_into,
+    encode_cursor_packet, encode_cursor_packet_owned, encode_frame_packet,
+    encode_frame_packet_owned, encode_vnc_control, read_packet, read_packet_budgeted,
+    read_packet_inner, write_packet, write_packet_into,
 };
 
 pub mod android;
@@ -46,3 +48,7 @@ pub mod secret;
 pub mod spice;
 
 pub mod x11;
+
+pub mod mtp;
+
+pub mod browser;

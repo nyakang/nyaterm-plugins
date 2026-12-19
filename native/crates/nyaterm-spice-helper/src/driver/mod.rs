@@ -13,7 +13,9 @@ use nyaterm_remote_desktop::spice::protocol::{
 };
 
 use crate::driver::pipe::{Outbox, start_reader};
+use crate::frame::selection::FrameTicket;
 use crate::native::{NativeClient, NativeError, NativeEvent, NativeRuntime};
+use nyaterm_remote_desktop::RemoteFrameEvent;
 
 type Inbox = Receiver<io::Result<Option<SpiceControl>>>;
 
@@ -148,8 +150,14 @@ fn run(inbox: Inbox, outbox: &Outbox) -> Result<(), SpiceErrorKind> {
                 }
                 outbox.control(control)?;
             }
-            NativeEvent::Frame { channel, event } => {
-                outbox.send(encode_frame(channel, event).map_err(|_| SpiceErrorKind::Protocol)?)?;
+            NativeEvent::Frame {
+                channel,
+                event,
+                ticket,
+            } => {
+                queue_frame(outbox, channel, event, ticket, |ticket| {
+                    client.frame_queued(ticket)
+                })?;
             }
             NativeEvent::Cursor { channel, event } => {
                 outbox
@@ -159,12 +167,30 @@ fn run(inbox: Inbox, outbox: &Outbox) -> Result<(), SpiceErrorKind> {
     }
 }
 
+fn queue_frame(
+    outbox: &Outbox,
+    channel: u32,
+    event: RemoteFrameEvent,
+    ticket: Option<FrameTicket>,
+    queued: impl FnOnce(Option<FrameTicket>),
+) -> Result<(), SpiceErrorKind> {
+    outbox.send(encode_frame(channel, event).map_err(|_| SpiceErrorKind::Protocol)?)?;
+    queued(ticket);
+    Ok(())
+}
+
 fn dispatch(client: &mut NativeClient<'_>, command: SpiceControl) -> Result<(), SpiceErrorKind> {
     match command {
         SpiceControl::Input { events } => client.send_input(&events),
         SpiceControl::Clipboard { text } => return client.set_clipboard(text),
         SpiceControl::Resize { monitors } => return client.resize(&monitors),
         SpiceControl::SetVisible { visible } => client.set_visible(visible),
+        SpiceControl::SetPresentationTarget {
+            generation,
+            display,
+        } => {
+            client.set_presentation_target(generation, display);
+        }
         SpiceControl::SetMuted { muted } => client.set_muted(muted),
         SpiceControl::Refresh => client.refresh(),
         SpiceControl::SendFiles { transfer_id, paths } => {

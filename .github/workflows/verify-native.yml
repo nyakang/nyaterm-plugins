@@ -4,7 +4,7 @@ on:
     inputs:
       component:
         type: choice
-        options: [all, android, rdp, vnc, spice]
+        options: [all, android, rdp, vnc, spice, x11, browser, mtp]
         default: all
         required: true
       version:

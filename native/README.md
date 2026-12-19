@@ -1,6 +1,6 @@
 # Official native components
 
-Independent Rust workspace for Android, Builtin RDP, VNC and SPICE. Each helper has
+Independent Rust workspace for Android, USB MTP, Browser, X11, Builtin RDP, VNC and SPICE. Each helper has
 its own SemVer in Cargo.toml. nyaterm-native-protocol owns bounded wire contracts;
 the application pins it by exact Git revision. No crate depends on the app checkout.
 Windows Native RDP remains in NyaTerm.
@@ -51,6 +51,66 @@ remove or rotate it manually before collecting another diagnostic run. A
 `dvc_capabilities_response_generated` milestone means the reply was encoded,
 not that the server received it.
 
+## RDP authentication (1.2.4)
+
+CredSSP negotiation follows `use_nla`, including when the supplied password is
+missing or empty. Password presence never silently selects TLS instead. The
+application collects missing credentials before starting a Builtin NLA session
+and explicitly sends `use_nla = false` for its No authentication mode. Windows
+Native RDP retains the installed system component's authentication flow.
+
+A server's `HYBRID_REQUIRED_BY_SERVER` rejection is a negotiation failure, while
+`STATUS_LOGON_FAILURE` remains an authentication failure even inside NLA or X224
+context. Confirmed transport failures still use the existing error-chain policy.
+Certificate validation, IPC 13 and stored formats are unchanged. Diagnostics
+retain only allowlisted numeric session options, never raw stderr or credentials.
+
+Ship with the application recovery changes in nyakang/nyaterm#1440. Users update
+the RDP component manually in Plugins; updating the application alone does not
+replace an already installed compatible helper. Validate Windows authentication
+and Builtin/Native recovery before publishing through the protected signing
+pipeline. Unit and lifecycle checks run with:
+
+```sh
+cargo test --locked -p nyaterm-rdp-helper
+cargo check --locked -p nyaterm-rdp-helper
+cargo clippy --locked -p nyaterm-rdp-helper --all-targets
+```
+
+## RDP clipboard ownership (1.2.3)
+
+IPC 13 adds opt-in `managed_clipboard` fields to ClientHello and server
+capabilities. Both default to false. Only negotiated peers exchange the managed
+clipboard commands/events. Without client opt-in the helper disables clipboard
+redirection and emits a nonfatal update notice; a new application similarly
+turns off the ephemeral clipboard setting when connecting to an older helper.
+Saved connection settings and backup formats do not change.
+
+The application owns one persistent system clipboard connection, observes local
+text/file changes and grants a session an authorization epoch and private cache
+root. The helper never accesses the system clipboard. It accepts snapshots only
+for the active epoch, returns Started/Ready events tagged with that epoch and
+request plus the last observed local clipboard revision, and sends file paths relative to the application-provided cache root.
+The application acknowledges remote publications using Observed commands without
+echoing their contents; delayed Started notifications cannot rebase onto a newer
+local copy. Local snapshot scanning runs on a bounded worker; revocation is not queued
+behind a directory scan. Completed file caches survive helper shutdown so a
+local paste can finish. The application validates paths, checks clipboard
+freshness, publishes content and reports transfer completion. Partial downloads
+are cancelled on revocation; late stream responses cannot fail a newer transfer.
+
+Drain access permits an existing remote download to finish after Alt+Tab, but
+starts no new copies. Switching sessions or locking the application revokes the
+epoch. The application must recheck both epoch and local clipboard contents
+before publication, including after cache validation. A missing format response
+reports a nonfatal timeout and requires manual reconnect if it never arrives;
+reusing the outstanding slot would misidentify a late response.
+
+Validation: Linux protocol/state tests and helper lifecycle tests cover legacy
+handshakes, revoked requests, drain access, repeated text/file transitions,
+retained caches and stale chunks. Windows/macOS and live Windows RDP clipboard
+interoperability require platform smoke testing before component publication.
+
 ## Development
 
 Run from this directory:
@@ -78,6 +138,19 @@ Android packages own adb, FFmpeg and the embedded scrcpy server. SPICE packages 
 its dynamic runtime. Component packaging checks inventory, executable architecture,
 macOS deployment version and Linux glibc requirements. Helpers retain decoder panic
 containment and server-facing security policy enforcement.
+
+RDP and VNC also publish a fully static x86_64 musl package. Build from this
+directory so Docker can copy both the preparation script and its pinned dependency
+manifest:
+
+```sh
+docker build --build-arg RUST_VERSION=1.99.1 -t native-musl -f scripts/compat/linux-musl/Dockerfile .
+docker run --rm -e COMPONENT=vnc -v "$(pwd)/..:/src" -w /src/native native-musl bash scripts/compat/linux-musl/build.sh
+```
+
+ARM musl is not currently built by the release workflow. Android and SPICE retain
+their glibc packages because their bundled resources require glibc. The signing
+and public verification matrix must match the packages the workflow produces.
 
 ## Release and first deployment
 
@@ -108,11 +181,14 @@ challenge before platform builds; it does not publish objects.
    update `Cargo.lock`. Merge the reviewed change into main.
 3. Dispatch **Official native components** with `publish=false`, the component
    and a tested application SemVer range (initial default `>=2.0.8, <3`). All six
-   normal targets and x64 glibc 2.31 must pass. Unsigned build artifacts cannot be
+   normal targets and x64 glibc 2.31 must pass, plus x64 musl for RDP/VNC.
+   Unsigned build artifacts cannot be
    imported by production NyaTerm.
 4. Dispatch the same commit from main with `publish=true`. Approve protected
    environment jobs after reviewing the source and results. The workflow checks
-   configuration, builds, signs and preserves seven packages, then publishes.
+   configuration, builds, signs and preserves the complete component matrix,
+   then publishes (eight packages for RDP/VNC, seven for Android/SPICE/MTP, two for
+   Browser and one for X11).
 5. Download the publication summary artifact and run:
 
    ```sh

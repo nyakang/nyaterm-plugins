@@ -27,7 +27,7 @@ class PublicVerificationTests(unittest.TestCase):
     def test_package_size_mismatch_rejected_before_manifest_use(self):
         releases = [dict(component="vnc", version="1.0.0", target=t, runtime=r,
                          url="https://downloads.nyaterm.app/native/v1/test.zip", size=100, sha256="a" * 64)
-                    for t, r in verify_public.PLATFORMS]
+                    for t, r in verify_public.component_platforms("vnc")]
         def download(url, path, limit):
             if url == verify_public.INDEX:
                 path.write_text(json.dumps(dict(index=json.dumps(dict(schema_version=1, releases=releases)), signature="signed")))
@@ -60,3 +60,13 @@ class PublicVerificationTests(unittest.TestCase):
                 self.fail("X11 must not read the legacy index")
         with mock.patch.object(verify_public, "download", side_effect=download), mock.patch.object(verify_public, "verify_signature"), mock.patch.object(verify_public, "inspect", return_value=(manifest, {"component.json": b"{}", "component.minisig": b"signed"})):
             self.assertEqual(verify_public.verify(["x11"], "1.0.0")["packages"], 1)
+
+    def test_mtp_never_uses_the_legacy_index(self):
+        seen = []
+        def download(url, path, limit):
+            seen.append(url)
+            path.write_text(json.dumps(dict(index=json.dumps(dict(schema_version=1, releases=[])), signature="signed")))
+        with mock.patch.object(verify_public, "download", side_effect=download), mock.patch.object(verify_public, "verify_signature"):
+            with self.assertRaisesRegex(ValueError, "incomplete public platform matrix"):
+                verify_public.verify(["mtp"], "1.0.0")
+        self.assertEqual(seen, [verify_public.INDEX.replace("/index.json", "/mtp/index.json")])

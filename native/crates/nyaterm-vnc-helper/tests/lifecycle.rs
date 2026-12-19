@@ -483,3 +483,140 @@ fn mismatched_client_receives_actual_helper_version_before_exit() {
         assert!(!child.wait().unwrap().success());
     }
 }
+
+#[test]
+fn stalled_stdout_heartbeats_do_not_block_input_or_disconnect() {
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    struct ReapOnDrop(Child);
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (key_tx, key_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(b"RFB 003.008\n").unwrap();
+        stream.read_exact(&mut [0; 12]).unwrap();
+        stream.write_all(&[1, 1]).unwrap();
+        stream.read_exact(&mut [0; 1]).unwrap();
+        stream.write_all(&0u32.to_be_bytes()).unwrap();
+        let mut shared = [0];
+        stream.read_exact(&mut shared).unwrap();
+        assert_eq!(shared[0], 1);
+        stream.write_all(&1024u16.to_be_bytes()).unwrap();
+        stream.write_all(&1024u16.to_be_bytes()).unwrap();
+        stream
+            .write_all(&Vec::<u8>::from(vnc::PixelFormat::rgba()))
+            .unwrap();
+        stream.write_all(&0u32.to_be_bytes()).unwrap();
+        stream.read_exact(&mut [0; 20]).unwrap();
+        let mut encodings_header = [0; 4];
+        stream.read_exact(&mut encodings_header).unwrap();
+        let count = u16::from_be_bytes([encodings_header[2], encodings_header[3]]);
+        stream
+            .read_exact(&mut vec![0; usize::from(count) * 4])
+            .unwrap();
+        stream.read_exact(&mut [0; 10]).unwrap();
+        // Each 20-byte Tight fill expands to 4 MiB. The first exceeds pipe
+        // capacity, and the remaining frames fill the decoded-pixel budget.
+        for _ in 0..32 {
+            stream
+                .write_all(&[
+                    0, 0, 0, 1, 0, 0, 0, 0, 4, 0, 4, 0, 0, 0, 0, 7, 0x80, 1, 2, 3,
+                ])
+                .unwrap();
+        }
+        ready_tx.send(()).unwrap();
+        let mut saw_key = false;
+        loop {
+            let mut kind = [0];
+            if stream.read(&mut kind).unwrap() == 0 {
+                break;
+            }
+            match kind[0] {
+                3 => stream.read_exact(&mut [0; 9]).unwrap(),
+                4 => {
+                    let mut key = [0; 7];
+                    stream.read_exact(&mut key).unwrap();
+                    if key == [1, 0, 0, 0, 0, 0, 0x61] {
+                        saw_key = true;
+                        key_tx.send(()).unwrap();
+                    }
+                }
+                other => panic!("unexpected client message type {other}"),
+            }
+        }
+        assert!(saw_key);
+        closed_tx.send(()).unwrap();
+    });
+    let mut child = ReapOnDrop(spawn_helper());
+    let mut stdin = child.0.stdin.take().unwrap();
+    let mut stdout = child.0.stdout.take().unwrap();
+    handshake(&mut stdin, &mut stdout);
+    send(
+        &mut stdin,
+        &VncControlMessage::Connect {
+            session_id: "stalled".into(),
+            config: config(port),
+        },
+    );
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    // Stop reading stdout while Pongs are produced. Stdin must keep parsing.
+    for sequence in 0..1000 {
+        send(&mut stdin, &VncControlMessage::Ping { sequence });
+    }
+    send(
+        &mut stdin,
+        &VncControlMessage::Input {
+            session_id: "stalled".into(),
+            events: vec![VncInputEvent::Key {
+                keysym: 0x61,
+                pressed: true,
+            }],
+        },
+    );
+    key_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    send(
+        &mut stdin,
+        &VncControlMessage::Disconnect {
+            session_id: "stalled".into(),
+        },
+    );
+    closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(stdin);
+    let drain = std::thread::spawn(move || io_copy_to_sink(&mut stdout));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "helper did not exit after output resumed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drain.join().unwrap();
+    server.join().unwrap();
+}
+
+fn io_copy_to_sink(reader: &mut impl std::io::Read) {
+    std::io::copy(reader, &mut std::io::sink()).unwrap();
+}

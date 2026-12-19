@@ -19,12 +19,15 @@ use nyaterm_remote_desktop::RdpControlMessage;
 use super::files::{build_local_snapshot, to_filetime};
 use super::{ClipboardBridge, ClipboardInput};
 use crate::Outbound;
+use nyaterm_remote_desktop::clipboard::{
+    ClipboardAccess, ClipboardCommand, ClipboardContent, ClipboardEvent,
+};
 
 struct ProtocolHarness {
     bridge: Arc<ClipboardBridge>,
     client: CliprdrClient,
     messages: mpsc::Receiver<ClipboardMessage>,
-    output: mpsc::Receiver<Outbound>,
+    output: crate::output::OutputReceiver,
 }
 
 impl ProtocolHarness {
@@ -37,8 +40,9 @@ impl ProtocolHarness {
     }
 
     fn with_file_capability(file_enabled: bool) -> Self {
-        let (output_tx, output) = mpsc::sync_channel(1);
+        let (output_tx, output) = crate::output::channel(32);
         let bridge = ClipboardBridge::new("clipboard-test".into(), output_tx, file_enabled);
+        bridge.managed.lock().unwrap().access = ClipboardAccess::Active;
         let (sender, messages) = mpsc::channel();
         bridge.state.lock().unwrap().input = Some(ClipboardInput::Test(sender));
         let client = bridge.cliprdr_client();
@@ -52,12 +56,25 @@ impl ProtocolHarness {
 
     fn receive(&mut self, pdu: ClipboardPdu<'_>) -> Vec<Vec<u8>> {
         let bytes = encode_vec(&pdu).unwrap();
-        self.client
+        let result = self
+            .client
             .process(&bytes)
             .unwrap()
             .into_iter()
             .map(|message| message.encode_unframed_pdu().unwrap())
-            .collect()
+            .collect();
+        if matches!(pdu, ClipboardPdu::FormatList(_))
+            && let Ok(Outbound::Control(message)) = self.output.try_recv()
+        {
+            assert!(matches!(
+                *message,
+                RdpControlMessage::ManagedClipboardEvent {
+                    event: ClipboardEvent::Started { .. },
+                    ..
+                }
+            ));
+        }
+        result
     }
 
     fn outgoing(&mut self) -> Vec<Vec<u8>> {
@@ -255,8 +272,14 @@ fn remote_copy_is_delivered_over_ipc_and_does_not_disable_later_local_copies() {
     let Outbound::Control(message) = harness.output.try_recv().unwrap() else {
         panic!("expected a control message");
     };
-    let RdpControlMessage::Clipboard {
-        text, generation, ..
+    let RdpControlMessage::ManagedClipboardEvent {
+        event:
+            ClipboardEvent::Ready {
+                content: ClipboardContent::Text(text),
+                request: generation,
+                ..
+            },
+        ..
     } = *message
     else {
         panic!("expected IPC clipboard event");
@@ -275,6 +298,53 @@ fn remote_copy_is_delivered_over_ipc_and_does_not_disable_later_local_copies() {
     harness.outgoing();
     harness.receive(ClipboardPdu::FormatListResponse(FormatListResponse::Ok));
     harness.request_text("new local text");
+}
+
+#[test]
+fn local_snapshot_supersedes_pending_text_and_allows_the_next_remote_copy() {
+    let mut harness = ProtocolHarness::new();
+    harness.connect();
+    let formats = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+    let list = || ClipboardPdu::FormatList(FormatList::new_unicode(&formats, true).unwrap());
+    harness.receive(list());
+    assert_eq!(harness.outgoing().len(), 1);
+
+    harness
+        .bridge
+        .command(ClipboardCommand::Snapshot {
+            epoch: 0,
+            revision: 1,
+            content: ClipboardContent::Text("local".into()),
+        })
+        .unwrap();
+    assert_eq!(harness.outgoing().len(), 1);
+    harness.receive(ClipboardPdu::FormatListResponse(FormatListResponse::Ok));
+    harness.request_text("local");
+    harness.receive(ClipboardPdu::FormatDataResponse(
+        OwnedFormatDataResponse::new_unicode_string("obsolete"),
+    ));
+    assert!(harness.output.try_recv().is_err(), "local copy wins");
+    assert!(harness.messages.try_recv().is_err());
+
+    harness.receive(list());
+    assert_eq!(harness.outgoing().len(), 1);
+    harness.receive(ClipboardPdu::FormatDataResponse(
+        OwnedFormatDataResponse::new_unicode_string("current"),
+    ));
+    let Outbound::Control(message) = harness.output.try_recv().unwrap() else {
+        panic!("expected clipboard event");
+    };
+    assert!(matches!(
+        *message,
+        RdpControlMessage::ManagedClipboardEvent {
+            event: ClipboardEvent::Ready {
+                request: 2,
+                content: ClipboardContent::Text(text),
+                ..
+            },
+            ..
+        } if text == "current"
+    ));
 }
 
 #[test]
@@ -495,7 +565,15 @@ async fn text_only_timeouts_are_reported_while_the_helper_waits_for_control() {
     let Outbound::Control(message) = harness.output.try_recv().unwrap() else {
         panic!("expected a control message");
     };
-    let RdpControlMessage::Clipboard { text, .. } = *message else {
+    let RdpControlMessage::ManagedClipboardEvent {
+        event:
+            ClipboardEvent::Ready {
+                content: ClipboardContent::Text(text),
+                ..
+            },
+        ..
+    } = *message
+    else {
         panic!("expected the current remote text");
     };
     assert_eq!(text, "current remote text");

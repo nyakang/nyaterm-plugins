@@ -8,9 +8,43 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import components
 import preflight
+import publish
 
 
 class PreflightTests(unittest.TestCase):
+    def test_published_version_is_rejected_before_build_for_each_index(self):
+        for component in components.IDS:
+            with self.subTest(component=component):
+                release = dict(component=component, version="1.2.4", target="x", runtime="y")
+                raw = json.dumps(dict(schema_version=1, releases=[release]))
+                def fetch(key, path):
+                    path.write_text(json.dumps(dict(index=raw, signature="signed")), encoding="utf-8")
+                    return '"etag"'
+                store = mock.Mock(fetch=mock.Mock(side_effect=fetch))
+                with mock.patch.object(publish, "verify_signature") as verify, mock.patch.object(preflight, "component_version", return_value="1.2.4"):
+                    with self.assertRaisesRegex(preflight.VersionConflict, f"{component} 1.2.4 is already published"):
+                        preflight.check_version(component, store)
+                expected = f"native/v1/{component}/index.json" if component in {"browser", "mtp", "x11"} else publish.INDEX_KEY
+                store.fetch.assert_called_once_with(expected, mock.ANY)
+                verify.assert_called_once_with(raw.encode(), "signed")
+                store.put.assert_not_called()
+
+    def test_new_version_ignores_other_components_with_same_version(self):
+        releases = [dict(component=c, version=v, target="x", runtime="y")
+                    for c, v in (("rdp", "1.2.4"), ("vnc", "1.2.5"))]
+        index = dict(schema_version=1, releases=releases)
+        with mock.patch.object(preflight, "fetch_index", return_value=(index, "etag")), mock.patch.object(preflight, "component_version", return_value="1.2.5"):
+            preflight.check_version("rdp", mock.Mock())
+
+    def test_first_release_requires_confirmed_absence(self):
+        store = mock.Mock()
+        store.fetch.return_value = None
+        preflight.check_version("browser", store)
+        store.fetch.side_effect = RuntimeError("read failed")
+        with self.assertRaises(RuntimeError):
+            preflight.check_version("browser", store)
+        store.put.assert_not_called()
+
     def config(self):
         return dict(GITHUB_REF="refs/heads/main", R2_ACCOUNT_ID="a" * 32,
                     R2_ACCESS_KEY_ID="fixture", R2_SECRET_ACCESS_KEY="fixture",
