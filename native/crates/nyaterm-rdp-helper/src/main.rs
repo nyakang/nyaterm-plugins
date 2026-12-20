@@ -2186,13 +2186,13 @@ fn rgba_to_bgra(mut pixels: Vec<u8>) -> Vec<u8> {
 }
 
 fn rgb_u32_to_bgra(pixels: Vec<u32>) -> Vec<u8> {
-    let mut bgra = Vec::with_capacity(pixels.len().saturating_mul(4));
-    for pixel in pixels {
-        // The source is 0x00RRGGBB; adding the alpha byte turns little-endian
-        // storage into the B, G, R, A byte order GPUI expects.
-        bgra.extend_from_slice(&((pixel & 0x00ff_ffff) | 0xff00_0000).to_le_bytes());
-    }
-    bgra
+    // Collect fixed-size pixels so the conversion can be vectorized. Flattening
+    // the byte arrays preserves their allocation and little-endian BGRA order.
+    pixels
+        .into_iter()
+        .map(|pixel| ((pixel & 0x00ff_ffff) | 0xff00_0000).to_le_bytes())
+        .collect::<Vec<_>>()
+        .into_flattened()
 }
 
 fn convert_input(

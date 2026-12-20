@@ -1133,8 +1133,7 @@ async fn handle_vnc_event(
             validate_framebuffer_dimensions(u32::from(width), u32::from(height))?;
             output.reset(u32::from(width), u32::from(height)).await?;
         }
-        VncEvent::RawImage(rect, mut pixels) => {
-            rgba_to_bgra(&mut pixels);
+        VncEvent::RawImage(rect, pixels) => {
             // A server may send pixels before any resolution event; synthesize the
             // reset from the first rectangle so the epoch is never zero.
             let epoch = if output.epoch == 0 {
@@ -1154,7 +1153,9 @@ async fn handle_vnc_event(
                 width: u32::from(rect.width),
                 height: u32::from(rect.height),
                 stride: u32::from(rect.width) * 4,
-                format: PixelFormat::Bgra8,
+                // The host converts RGBA while copying into the framebuffer.
+                // Cursor packets still require explicit BGRA conversion below.
+                format: PixelFormat::Rgba8,
                 pixels: pixels.into(),
             };
             output.frame(frame, lease).await?;
@@ -1711,6 +1712,50 @@ mod tests {
             assert_eq!(classified.kind, VncErrorKind::Authentication);
             assert!(!classified.password_required);
         }
+    }
+
+    #[tokio::test]
+    async fn raw_image_preserves_rgba_until_framebuffer_composition() {
+        use nyaterm_remote_desktop::{
+            Framebuffer, PixelFormat, RemoteFrameEvent, VNC_FRAMEBUFFER_LIMITS,
+            decode_frame_packet_owned,
+        };
+        let (tx, rx) = output::channel_with_limit(8);
+        let mut output = SessionOutput::new("session".into(), tx);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        handle_vnc_event(
+            &mut output,
+            VncEvent::RawImage(rect, vec![10, 20, 30, 128]),
+            None,
+        )
+        .await
+        .unwrap();
+        let packet = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|msg| match msg {
+                Outbound::Packet(packet, _) => Some(packet),
+                _ => None,
+            })
+            .unwrap();
+        let (_, frame) = decode_frame_packet_owned(packet).unwrap();
+        let RemoteFrameEvent::Bitmap {
+            epoch,
+            format,
+            pixels,
+            ..
+        } = &frame
+        else {
+            panic!()
+        };
+        assert_eq!(*format, PixelFormat::Rgba8);
+        assert_eq!(&pixels[..], &[10, 20, 30, 128]);
+        let mut fb = Framebuffer::new(*epoch, 1, 1, VNC_FRAMEBUFFER_LIMITS).unwrap();
+        fb.apply(&frame).unwrap();
+        assert_eq!(fb.pixels(), &[30, 20, 10, 128]);
     }
 
     #[tokio::test]
