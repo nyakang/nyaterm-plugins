@@ -6,7 +6,9 @@ if [[ "$(uname -s)" == Darwin ]]; then
   # Build the private runtime from pinned sources; Homebrew supplies tools only.
   # Both workflows install pinned Meson via pip. Homebrew Meson pulls in a conflicting Python.
   meson --version
-  brew install ninja pkg-config cmake nasm bison flex
+  # Avoid rebuilding CMake from source on Intel runners that already provide it.
+  if ! command -v cmake >/dev/null; then brew install cmake; fi
+  brew install ninja pkg-config nasm bison flex
 else
   # Packaging modules (including zstandard) are installed into setup-python's
   # interpreter by the caller; Ubuntu 22.04 has no python3-zstandard package.
