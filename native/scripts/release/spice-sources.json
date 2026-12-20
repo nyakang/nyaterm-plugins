@@ -50,7 +50,7 @@
     },
     "ca-certificates": {
       "version": "20260816",
-      "url": "https://ftp.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20260816+nmu1.tar.xz",
+      "url": "https://snapshot.debian.org/archive/debian/20261127T000000Z/pool/main/c/ca-certificates/ca-certificates_20260816+nmu1.tar.xz",
       "sha256": "914416a1e44a25733aff51092fe4e27fdec1c9f6e8d1db0b8364922486153134"
     },
     "gstreamer": {
