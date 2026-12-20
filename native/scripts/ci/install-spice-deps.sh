@@ -4,7 +4,9 @@ set -euo pipefail
 if [[ "$(uname -s)" == Darwin ]]; then
   # Runtime bottles may require a newer macOS than the app's 12.0 baseline.
   # Build the private runtime from pinned sources; Homebrew supplies tools only.
-  brew install meson ninja pkg-config cmake nasm bison flex
+  # Both workflows install pinned Meson via pip. Homebrew Meson pulls in a conflicting Python.
+  meson --version
+  brew install ninja pkg-config cmake nasm bison flex
 else
   # Packaging modules (including zstandard) are installed into setup-python's
   # interpreter by the caller; Ubuntu 22.04 has no python3-zstandard package.
