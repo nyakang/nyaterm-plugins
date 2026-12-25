@@ -21,6 +21,7 @@ use std::thread;
 use glib::ControlFlow;
 use glib::translate::ToGlibPtr;
 use gtk::prelude::*;
+use javascriptcore::ValueExt;
 use webkit2gtk::{
     AuthenticationRequest, AuthenticationScheme, Credential, CredentialPersistence, FindOptions,
     LoadEvent, NavigationPolicyDecision, NetworkProxyMode, NetworkProxySettings,
@@ -38,6 +39,7 @@ use x11rb::protocol::xproto::{
 };
 
 use nyaterm_native_protocol::browser::error;
+use nyaterm_native_protocol::browser::fill::{FillReport, fill_login_script};
 use nyaterm_native_protocol::browser::policy::{CertificatePolicy, Origin, webkit_proxy_uri};
 use nyaterm_native_protocol::browser::{
     BrowserCommand, BrowserEvent, FrameError, PROTOCOL_VERSION, PhysicalRect,
@@ -436,14 +438,17 @@ impl Session {
                 *self.credentials.borrow_mut() = Credentials { username, password };
                 Outcome::Continue
             }
-            BrowserCommand::FillLogin { token, .. } => {
-                // This host does not advertise `capability::LOGIN_FILL` yet, so a
-                // correct application never sends this. Answering instead of
-                // exiting keeps a mismatched pairing to one disabled button.
-                self.emit.send(BrowserEvent::LoginFillFailed {
-                    token,
-                    code: "script_error".to_string(),
-                });
+            BrowserCommand::FillLogin {
+                token,
+                username,
+                password,
+                submit,
+            } => {
+                // The secret is wiped as soon as WebKit has copied the script
+                // it is spliced into.
+                let username = zeroize::Zeroizing::new(username);
+                let password = zeroize::Zeroizing::new(password);
+                self.fill_login(token, &username, &password, submit);
                 Outcome::Continue
             }
             BrowserCommand::Find {
@@ -566,6 +571,7 @@ impl Session {
                 nyaterm_native_protocol::browser::capability::CERTIFICATE_EXCEPTION.into(),
                 nyaterm_native_protocol::browser::capability::FOCUS_RELEASE.into(),
                 nyaterm_native_protocol::browser::capability::ACCELERATOR_POLICY.into(),
+                nyaterm_native_protocol::browser::capability::LOGIN_FILL.into(),
             ],
         });
         self.report_navigation(&url)
@@ -948,6 +954,52 @@ impl Session {
             options |= FindOptions::CASE_INSENSITIVE;
         }
         controller.search(query, options.bits(), MAX_FIND_MATCHES);
+    }
+
+    /// Writes the connection's identity and secret into the page's login form.
+    ///
+    /// One-shot by design: the script is built here, run in the main frame and
+    /// dropped, and the only thing that comes back is a flag string. The page
+    /// therefore has no channel to ask for the secret — it can only read what a
+    /// user would have typed, which is what a login form is for.
+    fn fill_login(&self, token: u64, username: &str, password: &str, submit: bool) {
+        let Some(web_view) = self.webview.as_ref() else {
+            // No page means no form; the application holds its control disabled
+            // until an answer arrives, so a missing webview still answers.
+            self.emit.send(BrowserEvent::LoginFillFailed {
+                token,
+                code: "script_error".to_string(),
+            });
+            return;
+        };
+        let script = fill_login_script(username, password, submit);
+        // The secret lives in this string until WebKit has copied it.
+        let script = zeroize::Zeroizing::new(script);
+        let emit = self.emit.clone();
+        web_view.evaluate_javascript(
+            script.as_str(),
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |result| {
+                let report = match result {
+                    Ok(value) => FillReport::parse(&value.to_str()),
+                    // A script that throws surfaces as an error here; the page
+                    // said nothing about a form, so this is a failed run rather
+                    // than an empty one.
+                    Err(_) => FillReport::failed("script_error"),
+                };
+                match report.error {
+                    Some(code) => emit.send(BrowserEvent::LoginFillFailed { token, code }),
+                    None => emit.send(BrowserEvent::LoginFilled {
+                        token,
+                        filled_username: report.filled_username,
+                        filled_password: report.filled_password,
+                        submitted: report.submitted,
+                    }),
+                }
+            },
+        );
     }
 
     fn report_navigation(&mut self, url: &str) -> Outcome {
