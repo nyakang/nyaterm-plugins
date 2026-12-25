@@ -9,6 +9,7 @@
 //! keeps timers, animations and video decoding alive, so a tab the user switched
 //! away from would otherwise keep a core busy.
 
+use nyaterm_native_protocol::browser::fill::{FillReport, fill_login_script};
 use nyaterm_native_protocol::browser::policy::{CertificatePolicy, Origin, diagnostic_origin};
 use std::cell::RefCell;
 use std::path::Path;
@@ -426,6 +427,48 @@ impl View {
         }));
         unsafe { self.webview.ExecuteScript(&HSTRING::from(script), &handler) }
             .map_err(|error| format!("cannot search the page: {error}"))
+    }
+
+    /// Writes the connection's identity and secret into the page's login form.
+    ///
+    /// One-shot by design: the script is built here, run once and discarded, and
+    /// the only thing that comes back is a flag string. The page therefore has no
+    /// channel to ask for the secret — it can only read what a user would have
+    /// typed, which is exactly what a login form is for.
+    pub fn fill_login(
+        &self,
+        token: u64,
+        username: &str,
+        password: &str,
+        submit: bool,
+        emit: &Emitter,
+    ) -> Result<(), String> {
+        let script = fill_login_script(username, password, submit);
+        // The secret lives in this string until the engine has copied it.
+        let script = zeroize::Zeroizing::new(script);
+        let done = emit.clone();
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |error, result| {
+            let report = if error.is_ok() {
+                FillReport::parse(&result)
+            } else {
+                FillReport::failed("script_error")
+            };
+            match report.error {
+                Some(code) => done.send(BrowserEvent::LoginFillFailed { token, code }),
+                None => done.send(BrowserEvent::LoginFilled {
+                    token,
+                    filled_username: report.filled_username,
+                    filled_password: report.filled_password,
+                    submitted: report.submitted,
+                }),
+            }
+            Ok(())
+        }));
+        unsafe {
+            self.webview
+                .ExecuteScript(&HSTRING::from(script.as_str()), &handler)
+        }
+        .map_err(|error| format!("cannot fill the page form: {error}"))
     }
 
     /// Clears a previous search highlight by collapsing the selection.

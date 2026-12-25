@@ -341,6 +341,32 @@ impl Session {
                 }
                 Outcome::Continue
             }
+            BrowserCommand::FillLogin {
+                token,
+                username,
+                password,
+                submit,
+            } => {
+                // The secret is wiped as soon as the engine has copied the
+                // script it is spliced into.
+                let username = zeroize::Zeroizing::new(username);
+                let password = zeroize::Zeroizing::new(password);
+                // An answer always goes back, because the application keeps its
+                // control disabled until one arrives. A page that is not there
+                // yet and a script the engine refused are the same failure from
+                // the button's point of view.
+                let filled = match self.view.as_ref() {
+                    Some(view) => view.fill_login(token, &username, &password, submit, &self.emit),
+                    None => Err("no view".to_string()),
+                };
+                if filled.is_err() {
+                    self.emit.send(BrowserEvent::LoginFillFailed {
+                        token,
+                        code: "script_error".to_string(),
+                    });
+                }
+                Outcome::Continue
+            }
             BrowserCommand::Find {
                 query,
                 forward,
@@ -466,6 +492,7 @@ impl Session {
                 capability::CERTIFICATE_EXCEPTION.into(),
                 capability::FOCUS_RELEASE.into(),
                 capability::ACCELERATOR_POLICY.into(),
+                capability::LOGIN_FILL.into(),
             ],
         });
         self.report_navigation(&url)

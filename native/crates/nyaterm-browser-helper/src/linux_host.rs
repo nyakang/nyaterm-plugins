@@ -436,6 +436,16 @@ impl Session {
                 *self.credentials.borrow_mut() = Credentials { username, password };
                 Outcome::Continue
             }
+            BrowserCommand::FillLogin { token, .. } => {
+                // This host does not advertise `capability::LOGIN_FILL` yet, so a
+                // correct application never sends this. Answering instead of
+                // exiting keeps a mismatched pairing to one disabled button.
+                self.emit.send(BrowserEvent::LoginFillFailed {
+                    token,
+                    code: "script_error".to_string(),
+                });
+                Outcome::Continue
+            }
             BrowserCommand::Find {
                 query,
                 forward,
