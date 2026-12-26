@@ -62,9 +62,24 @@ fn serve_one(listener: &TcpListener) {
             .unwrap();
         let mut request = [0u8; 4096];
         let _ = stream.read(&mut request);
+        let content = if request.starts_with(b"GET /login ") {
+            r#"<form><input id="user"><input id="secret" type="password"></form>
+            <script>
+              document.getElementById("secret").onchange = function () {
+                if (document.getElementById("user").value === "__NYA_PASSWORD__" &&
+                    this.value === 'sample__NYA_SUBMIT__"\\猫') {
+                  document.title = "values verified";
+                }
+              };
+            </script>"#
+        } else if request.starts_with(b"GET /error ") {
+            r#"<script>document.querySelectorAll = () => { throw new Error(); };</script>"#
+        } else {
+            "<h1>browser helper probe</h1>"
+        };
         let body = format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>{PAGE_TITLE}</title></head>\
-             <body><h1>browser helper probe</h1></body></html>"
+             <body>{content}</body></html>"
         );
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -341,4 +356,74 @@ fn tls_navigation_to_another_port_is_blocked_before_network_access() {
         std::io::ErrorKind::WouldBlock
     );
     helper.shutdown();
+}
+
+#[test]
+fn login_fill_replies_to_each_request_and_preserves_literal_credentials() {
+    let (url, _server) = serve_pages();
+    let mut helper = spawn_helper("fill");
+    let fill = |token| BrowserCommand::FillLogin {
+        token,
+        username: "__NYA_PASSWORD__".into(),
+        password: "sample__NYA_SUBMIT__\"\\猫".into(),
+        submit: false,
+    };
+    let wait = Duration::from_secs(30);
+    let failed = |helper: &mut BrowserHelper, token, expected: &str| {
+        helper.send(fill(token)).unwrap();
+        assert!(wait_for(helper, wait, |event| matches!(event,
+            BrowserEvent::LoginFillFailed { token: reply, code } if *reply == token && code == expected)));
+    };
+    failed(&mut helper, 1, "script_error");
+    helper
+        .send(BrowserCommand::Initialize {
+            protocol: PROTOCOL_VERSION,
+            origin_url: url.clone(),
+            url: url.clone(),
+            rect: PhysicalRect::new(0, 0, 1024, 720),
+            scale_milli: 1000,
+        })
+        .unwrap();
+    let loaded =
+        |event: &BrowserEvent| matches!(event, BrowserEvent::LoadingFinished { success: true, .. });
+    assert!(wait_for(&mut helper, wait, loaded));
+    failed(&mut helper, 2, "no_login_form");
+    helper
+        .send(BrowserCommand::Navigate {
+            url: format!("{url}error"),
+        })
+        .unwrap();
+    assert!(wait_for(&mut helper, wait, loaded));
+    failed(&mut helper, 3, "script_error");
+    helper
+        .send(BrowserCommand::Navigate {
+            url: format!("{url}login"),
+        })
+        .unwrap();
+    assert!(wait_for(&mut helper, wait, loaded));
+    helper.send(fill(4)).unwrap();
+    let deadline = Instant::now() + wait;
+    let mut verified = false;
+    let mut replied = false;
+    while Instant::now() < deadline && !(verified && replied) {
+        for event in helper.drain_events() {
+            match event {
+                BrowserEvent::TitleChanged { title } => verified |= title == "values verified",
+                BrowserEvent::LoginFilled {
+                    token: 4,
+                    filled_username: true,
+                    filled_password: true,
+                    submitted: false,
+                } => replied = true,
+                BrowserEvent::LoginFillFailed { .. } => panic!("login fill failed"),
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    helper.shutdown();
+    assert!(
+        verified && replied,
+        "verified={verified}, replied={replied}"
+    );
 }

@@ -131,6 +131,24 @@ pub enum BrowserCommand {
         username: String,
         password: String,
     },
+    /// Writes the connection's identity and secret into the page's own login
+    /// form.
+    ///
+    /// A console that shows a form is a different problem from one that answers
+    /// `401`: there is no challenge to answer, only two inputs to fill, and the
+    /// page keeps the values until the user submits. The script is run once and
+    /// discarded — nothing listens for a page, which is what keeps a page from
+    /// asking for the secret. `token` comes back in the result so an answer that
+    /// outlived its page can be dropped. Sent only to a host that advertises
+    /// [`capability::LOGIN_FILL`].
+    FillLogin {
+        token: u64,
+        username: String,
+        password: String,
+        /// Submit the form after filling. The application keeps this off: a
+        /// captcha or a second factor on the page would swallow the attempt.
+        submit: bool,
+    },
     /// Highlight matches of `query`, stepping to the next one in `forward`
     /// order. An empty query clears the highlight instead.
     Find {
@@ -213,6 +231,11 @@ pub mod capability {
     /// The host accepts [`BrowserCommand::SetAccelerators`] and replaces its
     /// built-in accelerator allowlist with the application's resolved keymap.
     pub const ACCELERATOR_POLICY: &str = "accelerator_policy";
+    /// The host accepts [`BrowserCommand::FillLogin`] and can run the one-shot
+    /// page script. Absent from a host that cannot reach into a page, so an
+    /// older application keeps its button disabled instead of sending a command
+    /// the host would treat as fatal.
+    pub const LOGIN_FILL: &str = "login_fill";
 }
 
 /// What the helper reports back.
@@ -265,6 +288,24 @@ pub enum BrowserEvent {
     /// step, so the find bar can say "no matches" without asking the page.
     FindResult {
         found: bool,
+    },
+    /// Outcome of the last [`BrowserCommand::FillLogin`]: which fields received a
+    /// value, and whether the form was submitted as well.
+    LoginFilled {
+        token: u64,
+        filled_username: bool,
+        filled_password: bool,
+        submitted: bool,
+    },
+    /// The last [`BrowserCommand::FillLogin`] could not run.
+    ///
+    /// `code` is one of `no_login_form` (nothing that looks like a login form on
+    /// this page), `frame_denied` (the document is a frame, not the page the
+    /// application is showing), `script_error` (the script threw or the host
+    /// could not run it). No page text travels back with it.
+    LoginFillFailed {
+        token: u64,
+        code: String,
     },
     /// The server asked for a scheme a username and password cannot answer.
     ///
@@ -331,7 +372,7 @@ pub enum FrameError {
 
 /// Serializes one value into a complete frame.
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
-    let payload = serde_json::to_vec(value)?;
+    let payload = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
     if payload.len() > MAX_FRAME_BYTES {
         return Err(FrameError::TooLong {
             length: payload.len(),
@@ -436,6 +477,12 @@ mod tests {
             BrowserCommand::SetCredentials {
                 username: "admin".to_string(),
                 password: "s3cret".to_string(),
+            },
+            BrowserCommand::FillLogin {
+                token: 3,
+                username: "admin".to_string(),
+                password: "s3cret".to_string(),
+                submit: false,
             },
             BrowserCommand::Focus,
             BrowserCommand::Blur,
@@ -609,6 +656,7 @@ mod tests {
 
 pub mod error;
 pub use error::{process_failed_code, web_error_code};
+pub mod fill;
 pub mod keycode;
 pub use keycode::vk_for_key_name;
 pub mod policy;

@@ -3247,6 +3247,7 @@ dependencies = [
  "gio",
  "glib",
  "gtk",
+ "javascriptcore-rs",
  "nyaterm-native-protocol",
  "rustls",
  "sha2 0.11.3",
