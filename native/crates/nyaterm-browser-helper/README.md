@@ -23,6 +23,12 @@ jobs, global admission, component leases and shutdown. Hiding retains the profil
 closing deletes it after reaping. The helper owns its COM/STA thread and framing.
 Panics on that thread produce a fatal IPC event.
 
+Each helper accepts one `Initialize` and keeps its view hidden until `SetVisible`.
+Use `Navigate` to change pages. A different saved origin requires a new helper.
+WebView2 attempts to suspend a hidden page. WebKitGTK handles hidden pages
+internally and cannot confirm suspension, so it answers an explicit
+`SetSuspended` request with `Suspended { suspended: false }`.
+
 Validation:
 
 - Linux: native-protocol and helper unit tests; release tooling tests.

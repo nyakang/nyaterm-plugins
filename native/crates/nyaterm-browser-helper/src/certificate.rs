@@ -1,5 +1,6 @@
 //! Fingerprints match browser/OS certificate viewers, independent of PEM wrapping.
 use base64::Engine;
+#[cfg(any(target_os = "linux", test))]
 use nyaterm_native_protocol::browser::policy::Origin;
 use sha2::{Digest, Sha256};
 
@@ -40,6 +41,7 @@ mod tests {
 }
 
 /// What a host should do with one `load-failed-with-tls-errors` report.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlsFailure {
     /// Retry with a host exception the engine keeps for this helper session.
@@ -59,6 +61,7 @@ pub enum TlsFailure {
 ///
 /// A missing fingerprint also fails closed: the application has nothing to
 /// compare a later `TrustCertificate` against and the user nothing to inspect.
+#[cfg(any(target_os = "linux", test))]
 pub fn classify_tls_failure(
     failing_uri: &str,
     fingerprint: Option<&str>,
@@ -102,6 +105,7 @@ pub fn classify_tls_failure(
 
 /// The host the engine's exception API expects: a DNS name or a bare address,
 /// never the bracketed IPv6 serialization a URL carries.
+#[cfg(any(target_os = "linux", test))]
 fn exception_host(uri: &str) -> Option<String> {
     match url::Url::parse(uri).ok()?.host()? {
         url::Host::Domain(host) => Some(host.to_string()),

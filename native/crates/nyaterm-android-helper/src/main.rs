@@ -17,6 +17,7 @@ use nyaterm_native_protocol::android::ipc::{
 };
 
 struct OutputState {
+    critical_controls: VecDeque<Control>,
     controls: VecDeque<Control>,
     latest: Option<Frame>,
     in_flight: Option<u64>,
@@ -34,6 +35,7 @@ struct OutputState {
 impl Default for OutputState {
     fn default() -> Self {
         Self {
+            critical_controls: VecDeque::new(),
             controls: VecDeque::new(),
             latest: None,
             in_flight: None,
@@ -60,6 +62,13 @@ struct Output {
 impl Output {
     fn control(&self, control: Control) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if is_critical_control(&control) {
+            // Lifecycle failures must survive a congested stdout pipe. These
+            // events are rare and are kept in a separate, non-dropping queue.
+            state.critical_controls.push_back(control);
+            self.changed.notify_all();
+            return;
+        }
         if state.controls.len() >= 32 {
             state.controls.pop_front();
         }
@@ -129,12 +138,22 @@ impl Output {
     }
 }
 
+fn is_critical_control(control: &Control) -> bool {
+    matches!(
+        control,
+        Control::Ready { .. } | Control::Disconnected | Control::Fatal { .. }
+    )
+}
+
 fn output_loop(output: Arc<Output>) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     loop {
         let packet = {
             let mut state = output.state.lock().unwrap_or_else(|p| p.into_inner());
             loop {
+                if let Some(control) = state.critical_controls.pop_front() {
+                    break Packet::Control(control);
+                }
                 if let Some(control) = state.controls.pop_front() {
                     break Packet::Control(control);
                 }
@@ -605,7 +624,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use crate::{Output, OutputState};
-    use nyaterm_native_protocol::android::ipc::Frame;
+    use nyaterm_native_protocol::android::ipc::{Control, Frame, InputOperation, InputRejection};
+
+    #[test]
+    fn critical_controls_survive_normal_control_overflow() {
+        let output = Output::default();
+        output.control(Control::Fatal {
+            code: "decoder_failed".into(),
+        });
+        for _ in 0..64 {
+            output.control(Control::InputRejected {
+                operation: InputOperation::Key,
+                code: InputRejection::InvalidInput,
+            });
+        }
+        let state = output.state.lock().unwrap();
+        assert!(matches!(
+            state.critical_controls.front(),
+            Some(Control::Fatal { .. })
+        ));
+        assert_eq!(state.controls.len(), 32);
+    }
     #[test]
     fn presentation_credit_replaces_pending_frames_without_unbounded_backlog() {
         let output = Output::default();

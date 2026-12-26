@@ -63,6 +63,15 @@ fn x11_child_obeys_visibility_bounds_and_focus() {
         MapState::UNMAPPED
     );
     helper
+        .send(BrowserCommand::SetSuspended { suspended: true })
+        .unwrap();
+    wait(|| {
+        helper
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, BrowserEvent::Suspended { suspended: false }))
+    });
+    helper
         .send(BrowserCommand::SetVisible { visible: true })
         .unwrap();
     helper

@@ -33,9 +33,9 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WM_APP, WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW,
+    IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow,
+    ShowWindow, TranslateMessage, WM_APP, WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, w};
 
@@ -227,6 +227,19 @@ fn a_focused_page_hands_the_keyboard_back_when_the_tab_goes_away() {
             .any(|name| name == capability::ACCELERATOR_POLICY),
         "a host that forwards shortcuts must say so: {capabilities:?}"
     );
+
+    let child = unsafe { FindWindowExW(Some(window.hwnd), None, w!("NyaTermBrowserHost"), None) }
+        .expect("embedded window");
+    assert!(!unsafe { IsWindowVisible(child) }.as_bool());
+    helper
+        .send(BrowserCommand::SetVisible { visible: true })
+        .unwrap();
+    helper.send(BrowserCommand::Ping { seq: 1 }).unwrap();
+    wait_for(&mut helper, Duration::from_secs(5), |event| {
+        matches!(event, BrowserEvent::Pong { seq: 1 })
+    })
+    .expect("show the page before focusing it");
+    assert!(unsafe { IsWindowVisible(child) }.as_bool());
 
     // The policy command must be accepted by the running host.
     helper

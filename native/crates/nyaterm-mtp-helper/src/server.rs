@@ -143,11 +143,16 @@ struct Download<'a, W> {
     output: &'a mut W,
     cancelled: &'a AtomicBool,
 }
+fn transfer_cancelled() -> io::Error {
+    // `Read::read_exact` and `Write::write_all` are required to retry
+    // `Interrupted`. Cancellation must escape those helpers immediately.
+    io::Error::new(io::ErrorKind::ConnectionAborted, "MTP transfer cancelled")
+}
 impl<W: Write> Write for Download<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         for chunk in bytes.chunks(CHUNK_BYTES) {
             if self.cancelled.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::Interrupted.into());
+                return Err(transfer_cancelled());
             }
             mtp::write(self.output, &Response::Data(chunk.to_vec()))?;
         }
@@ -180,7 +185,7 @@ impl<R: Read, W: Write> Read for Upload<'_, R, W> {
                     self.offset = 0;
                     mtp::write(self.output, &Response::Ready)?;
                 }
-                Request::Cancel => return Err(io::ErrorKind::Interrupted.into()),
+                Request::Cancel => return Err(transfer_cancelled()),
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
@@ -200,6 +205,7 @@ mod tests {
         self, Device, Entry, ErrorCode, MTP_PROTOCOL_VERSION, ObjectId, Request, Response,
     };
     use std::io::{Cursor, Read, Write};
+    use std::sync::atomic::AtomicBool;
     struct Fake {
         uploaded: Vec<u8>,
         writes: usize,
@@ -373,5 +379,31 @@ mod tests {
             responses.last(),
             Some(Response::Error(ErrorCode::TransferFailed))
         ));
+    }
+
+    #[test]
+    fn cancellation_is_not_retried_by_write_all() {
+        let cancelled = AtomicBool::new(true);
+        let mut download = super::Download {
+            output: &mut Vec::new(),
+            cancelled: &cancelled,
+        };
+        let error = download.write_all(b"payload").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn cancellation_is_not_retried_by_read_exact() {
+        let mut input = Vec::new();
+        mtp::write(&mut input, &Request::Cancel).unwrap();
+        let mut upload = super::Upload {
+            input: &mut Cursor::new(input),
+            output: &mut Vec::new(),
+            buffer: Vec::new(),
+            offset: 0,
+            remaining: 1,
+        };
+        let error = upload.read_exact(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
     }
 }

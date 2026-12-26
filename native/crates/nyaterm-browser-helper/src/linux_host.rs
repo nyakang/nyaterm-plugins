@@ -282,7 +282,7 @@ struct Session {
 impl Session {
     /// Creates the GTK window, reparents it under the application's window,
     /// and prepares the web context. The webview itself waits for
-    /// `Initialize`, which is always the first command.
+    /// `Initialize`. Credentials can arrive before the view exists.
     fn new(args: &Args, emit: Emitter) -> Result<Self, String> {
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_decorated(false);
@@ -394,9 +394,9 @@ impl Session {
                 Outcome::Continue
             }
             BrowserCommand::SetSuspended { .. } => {
-                // WebKitGTK exposes no suspend API; the command is accepted
-                // for protocol symmetry, and a hidden tab costs only what
-                // the engine itself decides a hidden page costs.
+                // WebKitGTK throttles unmapped views automatically. There is
+                // no public API to suspend or confirm suspension of the page.
+                self.emit.send(BrowserEvent::Suspended { suspended: false });
                 Outcome::Continue
             }
             BrowserCommand::Navigate { url } => self.report_navigation(&url),
@@ -468,6 +468,9 @@ impl Session {
                 Outcome::Continue
             }
             BrowserCommand::Focus => {
+                if !self.visible || self.bounds.is_empty() || self.webview.is_none() {
+                    return Outcome::Continue;
+                }
                 if let Some(x11) = self.x11.as_ref() {
                     // GTK maps the window on a separate connection. Finish the map
                     // before XSetInputFocus, even for back-to-back Show and Focus.
@@ -508,7 +511,7 @@ impl Session {
             (self.bounds.width / scale).max(1),
             (self.bounds.height / scale).max(1),
         );
-        if self.visible && self.bounds.width > 0 && self.bounds.height > 0 {
+        if self.visible && !self.bounds.is_empty() {
             self.window.show();
         } else {
             self.window.hide();
@@ -936,10 +939,14 @@ impl Session {
     }
 
     fn find(&self, query: &str, forward: bool, match_case: bool) {
-        let Some(web_view) = self.webview.as_ref() else {
-            return;
-        };
-        let Some(controller) = web_view.find_controller() else {
+        let Some(controller) = self
+            .webview
+            .as_ref()
+            .and_then(|view| view.find_controller())
+        else {
+            if !query.is_empty() {
+                self.emit.send(BrowserEvent::FindResult { found: false });
+            }
             return;
         };
         if query.is_empty() {

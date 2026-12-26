@@ -78,8 +78,6 @@ pub struct View {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
     runtime: String,
-    scale_milli: u32,
-    bounds: PhysicalRect,
     visible: bool,
     suspension: Suspension,
     tls_ports: Rc<RefCell<crate::certificate::TlsPortPolicy>>,
@@ -129,9 +127,7 @@ impl View {
             controller,
             webview,
             runtime,
-            scale_milli,
-            bounds,
-            visible: true,
+            visible: false,
             suspension,
             tls_ports: Rc::new(RefCell::new(crate::certificate::TlsPortPolicy::default())),
             credentials: Arc::new(Mutex::new(Credentials::default())),
@@ -140,12 +136,11 @@ impl View {
             certificate: Arc::new(Mutex::new(CertificatePolicy::default())),
             accelerators: AcceleratorPolicy::default(),
         };
-        // A new tab is meant to be looked at, so it starts visible; the
-        // application immediately corrects this if the tab is restored in the
-        // background.
+        // Keep the child hidden until the application has applied its tab
+        // visibility. This avoids a background tab flashing during startup.
         view.apply_scale(scale_milli);
         view.apply_bounds(bounds);
-        view.set_visible_now(true);
+        view.set_visible_now(false);
         view.configure_settings();
         if !devtools {
             view.restrict_settings();
@@ -162,8 +157,8 @@ impl View {
 
     /// Sets what the next authentication challenge is answered with.
     ///
-    /// Empty credentials mean "none": the challenge is then left to the
-    /// webview, which shows its own dialog.
+    /// Empty credentials clear the stored answer. The embedded host cancels an
+    /// unanswered challenge so the application remains in control of input.
     pub fn set_credentials(&mut self, credentials: Credentials) {
         if let Ok(mut current) = self.credentials.lock() {
             *current = credentials;
@@ -183,11 +178,9 @@ impl View {
     /// Answers HTTP authentication challenges with the credentials the
     /// application supplied.
     ///
-    /// WebView2 raises this for Basic, Digest and NTLM, and for proxy
-    /// authentication. The host here is a child window inside another
-    /// application, so relying on WebView2's own challenge dialog is a promise
-    /// this build cannot keep; answering the event is what makes an appliance
-    /// console behind a password prompt usable at all.
+    /// WebView2 raises this for Basic and Digest on the saved origin. The host
+    /// here is a child window inside another application, so relying on
+    /// WebView2's own challenge dialog is a promise this build cannot keep.
     fn attach_authentication(&self, emit: Emitter) -> Result<(), String> {
         let webview = self
             .webview
@@ -280,9 +273,8 @@ impl View {
 
     /// Resizes the page surface. The container window is moved by the caller;
     /// this only tells the controller how much of it the page owns.
-    pub fn apply_bounds(&mut self, rect: PhysicalRect) {
+    pub fn apply_bounds(&self, rect: PhysicalRect) {
         let rect = rect.sanitized();
-        self.bounds = rect;
         let rectangle = RECT {
             left: 0,
             top: 0,
@@ -292,14 +284,6 @@ impl View {
         unsafe {
             let _ = self.controller.SetBounds(rectangle);
         }
-    }
-
-    pub fn set_scale(&mut self, scale_milli: u32) {
-        if self.scale_milli == scale_milli {
-            return;
-        }
-        self.scale_milli = scale_milli;
-        self.apply_scale(scale_milli);
     }
 
     fn apply_scale(&self, scale_milli: u32) {
@@ -316,11 +300,12 @@ impl View {
 
     /// Shows or hides the page, suspending rendering resources while hidden.
     pub fn set_visible(&mut self, visible: bool) {
-        if self.visible == visible {
-            return;
+        if self.visible != visible {
+            self.visible = visible;
+            self.set_visible_now(visible);
         }
-        self.visible = visible;
-        self.set_visible_now(visible);
+        // The initial view is hidden while it navigates. The first explicit
+        // hide still needs to ask WebView2 to suspend that background page.
         self.set_suspended(!visible);
     }
 
@@ -397,36 +382,30 @@ impl View {
     /// find-bar UI of its own; WebView2's native `Find` API needs a newer
     /// runtime than the one this host accepts, and a missing runtime must not
     /// turn into a missing feature.
-    pub fn find(
-        &self,
-        query: &str,
-        forward: bool,
-        match_case: bool,
-        emit: &Emitter,
-    ) -> Result<(), String> {
+    pub fn find(&self, query: &str, forward: bool, match_case: bool, emit: &Emitter) {
         if query.is_empty() {
-            return self.find_stop();
+            let _ = self.find_stop();
+            return;
         }
         // Arguments: text, case sensitive, backwards, wrap around, whole word.
         let script = format!(
-            "String(window.find({}, {}, {}, true, false))",
+            "window.find({}, {}, {}, true, false)",
             js_string(query),
             if match_case { "true" } else { "false" },
             if forward { "false" } else { "true" },
         );
         let done = emit.clone();
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |error, result| {
-            if error.is_ok() {
-                // The script returns a JS string, so the callback hands back its
-                // JSON encoding: `"true"` rather than a boolean.
-                done.send(BrowserEvent::FindResult {
-                    found: result.contains("true"),
-                });
-            }
+            // WebView2 normally returns JSON `true`. Accept the quoted form
+            // too for runtimes that preserve the old string conversion.
+            done.send(BrowserEvent::FindResult {
+                found: error.is_ok() && result.trim_matches('"') == "true",
+            });
             Ok(())
         }));
-        unsafe { self.webview.ExecuteScript(&HSTRING::from(script), &handler) }
-            .map_err(|error| format!("cannot search the page: {error}"))
+        if unsafe { self.webview.ExecuteScript(&HSTRING::from(script), &handler) }.is_err() {
+            emit.send(BrowserEvent::FindResult { found: false });
+        }
     }
 
     /// Writes the connection's identity and secret into the page's login form.

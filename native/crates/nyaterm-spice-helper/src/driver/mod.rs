@@ -86,10 +86,12 @@ fn run(inbox: Inbox, outbox: &Outbox) -> Result<(), SpiceErrorKind> {
         _ => SpiceErrorKind::Connection,
     })?;
     let mut connecting = Some(Instant::now());
+    let mut idle_delay = Duration::from_millis(2);
     loop {
         if outbox.failed() {
             return Err(SpiceErrorKind::HelperCrash);
         }
+        let mut command_activity = false;
         for _ in 0..32 {
             let command = match inbox.try_recv() {
                 Ok(Ok(Some(command))) => command,
@@ -97,6 +99,7 @@ fn run(inbox: Inbox, outbox: &Outbox) -> Result<(), SpiceErrorKind> {
                 Ok(Err(_)) => return Err(SpiceErrorKind::Protocol),
                 Err(TryRecvError::Empty) => break,
             };
+            command_activity = true;
             if matches!(command, SpiceControl::Disconnect) {
                 drop(client);
                 outbox.control(SpiceControl::State {
@@ -127,9 +130,15 @@ fn run(inbox: Inbox, outbox: &Outbox) -> Result<(), SpiceErrorKind> {
             if client.failed() {
                 return Err(SpiceErrorKind::Protocol);
             }
-            std::thread::sleep(Duration::from_millis(2));
+            if command_activity {
+                idle_delay = Duration::from_millis(2);
+            } else {
+                std::thread::sleep(idle_delay);
+                idle_delay = (idle_delay * 2).min(Duration::from_millis(16));
+            }
             continue;
         };
+        idle_delay = Duration::from_millis(2);
         match event {
             NativeEvent::Control(control) => {
                 match &control {

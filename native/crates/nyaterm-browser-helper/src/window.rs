@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, IDC_ARROW,
     IsWindow, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos, ShowWindow, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -40,7 +40,7 @@ impl Container {
         let style = if top_level {
             WS_OVERLAPPEDWINDOW
         } else {
-            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
         };
         let (x, y) = if top_level {
             (CW_USEDEFAULT, CW_USEDEFAULT)
@@ -66,11 +66,6 @@ impl Container {
             )
         }
         .map_err(|error| format!("cannot create the browser host window: {error}"))?;
-        if top_level {
-            unsafe {
-                let _ = ShowWindow(window, SW_SHOW);
-            }
-        }
         Ok(Self { hwnd: window })
     }
 

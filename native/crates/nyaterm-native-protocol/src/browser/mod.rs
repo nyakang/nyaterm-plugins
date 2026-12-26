@@ -74,14 +74,13 @@ impl PhysicalRect {
 
 /// What the application asks the helper to do.
 ///
-/// `Initialize` is always the first command and carries everything the helper
-/// needs to create a view; later commands only mutate it. The parent window
-/// handle travels in the helper's argv instead, because the helper needs it
-/// before it can create a window at all.
+/// Each helper accepts one `Initialize`. Credentials can arrive before it so
+/// the first navigation can answer a challenge. The parent window handle
+/// travels in the helper's argv.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum BrowserCommand {
-    /// Create the webview, size it, and navigate to the first URL.
+    /// Create the hidden webview and navigate. Use `SetVisible` to show it.
     Initialize {
         protocol: u32,
         url: String,
@@ -99,8 +98,8 @@ pub enum BrowserCommand {
     SetVisible {
         visible: bool,
     },
-    /// Release or rebuild rendering resources. Hidden views are suspended so a
-    /// background tab stops animating and stops costing CPU.
+    /// Request suspension or resumption of a hidden view. This is best effort.
+    /// WebKitGTK manages hidden views itself and reports `suspended: false`.
     SetSuspended {
         suspended: bool,
     },
@@ -120,13 +119,14 @@ pub enum BrowserCommand {
         factor: f32,
     },
     /// Identity and secret used to answer HTTP authentication challenges
-    /// (Basic, Digest, NTLM).
+    /// (Basic and Digest).
     ///
     /// Appliance consoles put a password prompt in front of the page, and
     /// WebView2's own challenge dialog is a separate window that a host this
     /// small cannot rely on showing. The application resolves the connection's
-    /// credentials instead and sends them here. Empty strings clear them, which
-    /// hands the challenge back to the webview's own dialog.
+    /// credentials instead and sends them here. Empty strings clear them. The
+    /// embedded hosts cancel an unanswered challenge so the application can
+    /// show its own credential flow.
     SetCredentials {
         username: String,
         password: String,

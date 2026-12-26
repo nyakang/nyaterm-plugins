@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 const MAX_PACKETS: usize = 128;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAMES: usize = 2;
+const WRITE_BATCH_PACKETS: usize = 16;
+const WRITE_BATCH_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 struct Queue {
@@ -112,24 +114,46 @@ impl Outbox {
     fn write(&self, writer: impl Write) {
         let mut writer = BufWriter::with_capacity(256 * 1024, writer);
         loop {
-            let packet = {
+            let packets = {
                 let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
                 while queue.packets.is_empty() && !queue.closed {
                     queue = self.changed.wait(queue).unwrap_or_else(|p| p.into_inner());
                 }
-                let Some(packet) = queue.packets.pop_front() else {
+                if queue.packets.is_empty() {
                     return;
-                };
-                packet
+                }
+                let mut packets = Vec::with_capacity(WRITE_BATCH_PACKETS);
+                let mut bytes: usize = 0;
+                while packets.len() < WRITE_BATCH_PACKETS {
+                    let Some(packet) = queue.packets.front() else {
+                        break;
+                    };
+                    let packet_bytes = packet.encoded_len().unwrap_or(usize::MAX);
+                    if !packets.is_empty() && bytes.saturating_add(packet_bytes) > WRITE_BATCH_BYTES
+                    {
+                        break;
+                    }
+                    let packet = queue.packets.pop_front().expect("queue front exists");
+                    bytes = bytes.saturating_add(packet_bytes);
+                    packets.push(packet);
+                }
+                packets
             };
-            let result = write_packet_into(&mut writer, &packet).and_then(|()| writer.flush());
+            let result = packets
+                .iter()
+                .try_for_each(|packet| write_packet_into(&mut writer, packet))
+                .and_then(|()| writer.flush());
             let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
             // In-flight bytes count until the OS write completes. A blocked
             // pipe cannot hide an extra frame outside the memory budget.
-            queue.bytes = queue
-                .bytes
-                .saturating_sub(packet.encoded_len().unwrap_or(0));
-            queue.frames -= usize::from(packet.packet_type == PacketType::Frame);
+            if result.is_ok() {
+                for packet in &packets {
+                    queue.bytes = queue
+                        .bytes
+                        .saturating_sub(packet.encoded_len().unwrap_or(0));
+                    queue.frames -= usize::from(packet.packet_type == PacketType::Frame);
+                }
+            }
             if result.is_err() {
                 queue.failed = true;
                 return;
@@ -191,6 +215,20 @@ fn read_command(reader: &mut impl Read) -> io::Result<Option<SpiceControl>> {
 mod tests {
     use crate::driver::pipe::{Outbox, read_command};
     use nyaterm_remote_desktop::spice::protocol::{SpiceControl, SpiceErrorKind};
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingWriter(Arc<Mutex<usize>>);
+    impl Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
 
     #[test]
     fn backpressured_final_stripe_cannot_acknowledge_before_its_fifo_pixel_packet() {
@@ -290,5 +328,17 @@ mod tests {
             Err(SpiceErrorKind::ResourceLimit)
         );
         assert!(!outbox.can_frame());
+    }
+
+    #[test]
+    fn writer_flushes_control_packets_in_bounded_batches() {
+        let outbox = Outbox::default();
+        for sequence in 0..17 {
+            outbox.control(SpiceControl::Pong { sequence }).unwrap();
+        }
+        outbox.queue.lock().unwrap().closed = true;
+        let flushes = Arc::new(Mutex::new(0));
+        outbox.write(CountingWriter(flushes.clone()));
+        assert_eq!(*flushes.lock().unwrap(), 2);
     }
 }

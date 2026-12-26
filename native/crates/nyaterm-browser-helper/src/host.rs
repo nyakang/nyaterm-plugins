@@ -40,9 +40,6 @@ const HEARTBEAT_INTERVAL_MS: u32 = 5_000;
 /// How long the reader waits for the UI thread before giving up.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default initial viewport, used until the application sends real bounds.
-const FALLBACK_BOUNDS: PhysicalRect = PhysicalRect::new(0, 0, 1024, 720);
-
 enum Outcome {
     Continue,
     Quit,
@@ -139,7 +136,6 @@ struct Session {
     /// sends them as soon as it knows them, which can be before `Initialize`.
     credentials: Credentials,
     rect: PhysicalRect,
-    scale_milli: u32,
     visible: bool,
     suspension_timer: Option<Instant>,
 }
@@ -153,9 +149,8 @@ impl Session {
             container: None,
             view: None,
             credentials: Credentials::default(),
-            rect: FALLBACK_BOUNDS,
-            scale_milli: 1000,
-            visible: true,
+            rect: PhysicalRect::default(),
+            visible: false,
             suspension_timer: None,
         }
     }
@@ -272,12 +267,16 @@ impl Session {
                 Outcome::Continue
             }
             BrowserCommand::SetBounds { rect } => {
+                let changed = self.rect.is_empty() != rect.is_empty();
                 self.rect = rect;
                 if let Some(container) = self.container.as_ref() {
                     container.set_bounds(rect);
                 }
                 if let Some(view) = self.view.as_mut() {
                     view.apply_bounds(rect);
+                }
+                if changed && self.visible {
+                    self.apply_visibility();
                 }
                 self.emit.send(BrowserEvent::BoundsApplied {
                     rect: rect.sanitized(),
@@ -286,12 +285,7 @@ impl Session {
             }
             BrowserCommand::SetVisible { visible } => {
                 self.visible = visible;
-                if let Some(container) = self.container.as_ref() {
-                    container.set_visible(visible);
-                }
-                if let Some(view) = self.view.as_mut() {
-                    view.set_visible(visible);
-                }
+                self.apply_visibility();
                 Outcome::Continue
             }
             BrowserCommand::SetSuspended { suspended } => {
@@ -373,14 +367,9 @@ impl Session {
                 match_case,
             } => {
                 if let Some(view) = self.view.as_ref() {
-                    // A failed script must not look like "no matches": report it
-                    // as a page error so the toolbar can show the real reason.
-                    if let Err(message) = view.find(&query, forward, match_case, &self.emit) {
-                        self.emit.send(BrowserEvent::Fatal {
-                            code: "find".to_string(),
-                            message,
-                        });
-                    }
+                    view.find(&query, forward, match_case, &self.emit);
+                } else if !query.is_empty() {
+                    self.emit.send(BrowserEvent::FindResult { found: false });
                 }
                 Outcome::Continue
             }
@@ -391,7 +380,10 @@ impl Session {
                 Outcome::Continue
             }
             BrowserCommand::Focus => {
-                if let (Some(view), Some(container)) = (self.view.as_ref(), self.container.as_ref())
+                if self.visible
+                    && !self.rect.is_empty()
+                    && let (Some(view), Some(container)) =
+                        (self.view.as_ref(), self.container.as_ref())
                 {
                     view.focus(container.hwnd());
                 }
@@ -418,6 +410,16 @@ impl Session {
         }
     }
 
+    fn apply_visibility(&mut self) {
+        let visible = self.visible && !self.rect.is_empty();
+        if let Some(container) = &self.container {
+            container.set_visible(visible);
+        }
+        if let Some(view) = &mut self.view {
+            view.set_visible(visible);
+        }
+    }
+
     fn initialize(
         &mut self,
         protocol: u32,
@@ -435,16 +437,10 @@ impl Session {
             });
             return Outcome::Quit;
         }
-        self.rect = rect;
-        self.scale_milli = scale_milli;
-        // A second Initialize is a re-open in the same helper: reuse the view
-        // rather than stacking a second webview over the first.
-        if let Some(view) = self.view.as_mut() {
-            view.apply_bounds(rect);
-            view.set_scale(scale_milli);
-            view.set_visible(true);
-            return self.report_navigation(&url);
+        if self.view.is_some() {
+            return self.fail("protocol", "duplicate initialization".into());
         }
+        self.rect = rect;
         let parent = self.parent_window();
         let container = match Container::create(parent, rect, &self.args.label) {
             Ok(container) => container,
@@ -478,7 +474,9 @@ impl Session {
         }
         self.container = Some(container);
         self.view = Some(view);
-        self.visible = true;
+        if self.visible {
+            self.apply_visibility();
+        }
         self.emit.send(BrowserEvent::Ready {
             protocol: PROTOCOL_VERSION,
             runtime,
