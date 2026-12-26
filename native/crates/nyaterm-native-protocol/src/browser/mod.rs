@@ -372,7 +372,7 @@ pub enum FrameError {
 
 /// Serializes one value into a complete frame.
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
-    let payload = serde_json::to_vec(value)?;
+    let payload = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
     if payload.len() > MAX_FRAME_BYTES {
         return Err(FrameError::TooLong {
             length: payload.len(),
