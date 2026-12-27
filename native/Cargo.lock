@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-android-helper"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "ffmpeg-next",
  "nyaterm-native-protocol",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-browser-helper"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-mtp-helper"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cc",
  "libc",
@@ -3314,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterm-spice-helper"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.22.1",
  "cpal 0.18.2",
