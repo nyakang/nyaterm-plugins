@@ -18,6 +18,7 @@ ARG RUST_VERSION=1.99.1
 
 RUN apk add --no-cache \
       bash build-base curl git python3 py3-pip pkgconf \
+      openssl-dev openssl-libs-static \
       musl-dev linux-headers \
       # bindgen
       clang18 clang18-libclang llvm18 \

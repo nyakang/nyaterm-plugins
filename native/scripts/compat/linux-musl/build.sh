@@ -61,6 +61,11 @@ command -v pkg-config >/dev/null || { echo "pkg-config not found" >&2; exit 1; }
 export CC_x86_64_unknown_linux_musl="$CROSS"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$CROSS"
 export PKG_CONFIG_ALLOW_CROSS=1
+# IronRDP's dual-tls profile uses native-tls on Linux. Select the static
+# OpenSSL archives supplied by the musl image so the helper has no glibc or
+# shared-library runtime dependency.
+export OPENSSL_STATIC="${OPENSSL_STATIC:-1}"
+export PKG_CONFIG_ALL_STATIC="${PKG_CONFIG_ALL_STATIC:-1}"
 
 # rdp needs a static libasound; android needs a static ffmpeg. Both are
 # prebuilt and installed under $MUSL_DEPS (default /opt/musl-deps, matching the
