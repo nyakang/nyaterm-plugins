@@ -15,7 +15,7 @@ nyaterm-remote-desktop = { package = "nyaterm-native-protocol", path = "../nyate
 anyhow.workspace = true
 dirs.workspace = true
 hostname = "0.4.1"
-ironrdp-client = { version = "0.3.0", features = ["clipboard", "rdpdr", "rustls", "smartcard", "sound"] }
+ironrdp-client = { version = "0.3.0", features = ["clipboard", "rdpdr", "dual-tls", "smartcard", "sound"] }
 ironrdp-cfg.workspace = true
 ironrdp-connector = "0.14"
 ironrdp-cliprdr = "0.10"

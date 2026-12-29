@@ -1049,6 +1049,10 @@ fn build_config(
         // `none` authentication must not submit a password or enter CredSSP.
         .with_credssp(use_credssp)
         .with_tls(!use_credssp)
+        // Prefer the modern rustls profile and retry only a TLS handshake
+        // compatibility failure with the platform TLS provider. This keeps
+        // NLA/CredSSP enabled while matching old Schannel implementations.
+        .with_tls_compatibility(ironrdp_client::config::TlsCompatibility::Auto)
         // Without INFO_AUTOLOGON the Info Packet credentials are advisory: the
         // server shows its own logon screen and the saved password goes unused.
         .with_autologon(autologon)
@@ -2872,6 +2876,10 @@ mod tests {
             assert_eq!(
                 config.certificate_validation(),
                 ironrdp_tls::CertificateValidation::Strict
+            );
+            assert_eq!(
+                config.tls_compatibility(),
+                ironrdp_client::config::TlsCompatibility::Auto
             );
             assert!(config.certificate_validation_callback().is_some());
             assert!(matches!(
