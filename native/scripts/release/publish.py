@@ -21,6 +21,19 @@ def component_index_key(component):
     return INDEX_KEY
 
 
+def download_filename(record):
+    # These fields come from the validated, signed component manifest.
+    component, version, target, runtime = identity(record)
+    arch = {"x86_64": "x64", "aarch64": "arm64"}[target.split("-")[0]]
+    if runtime == "windows-msvc":
+        variant = f"windows-{arch}"
+    elif runtime == "macos":
+        variant = f"macos-{arch}"
+    else:
+        variant = f"linux-{arch}-{runtime}"
+    return f"nyaterm-{component}-{version}-{variant}.zip"
+
+
 class R2:
     def __init__(self):
         self.bucket = os.environ.get("R2_BUCKET", "nyaterm")
@@ -40,9 +53,11 @@ class R2:
             return None
         raise RuntimeError("Native object read failed; absence was not established")
 
-    def put(self, key, source, *, previous=None, immutable=False):
+    def put(self, key, source, *, previous=None, immutable=False, filename=None):
         options = ["--body", source, "--content-type", "application/json" if source.suffix == ".json" else "application/zip",
                    "--cache-control", "public, max-age=31536000, immutable" if immutable else "public, max-age=60, must-revalidate"]
+        if filename:
+            options += ["--content-disposition", f'attachment; filename="{filename}"']
         # R2 evaluates these conditions atomically against committed object state.
         options += ["--if-none-match", "*"] if immutable or previous is None else ["--if-match", previous]
         result = self.call("put-object", key, *options)
@@ -120,8 +135,8 @@ def _publish_records(records, store, report, index_key):
         envelope = json.dumps({"index": raw, "signature": sign_bytes(raw.encode())}, sort_keys=True) + "\n"
         if len(envelope.encode()) > 4 * 1024 * 1024:
             raise ValueError("native index size limit")
-        for package, key, _ in records:
-            store.put(key, package, immutable=True)
+        for package, key, record in records:
+            store.put(key, package, immutable=True, filename=download_filename(record))
             if report is not None:
                 report["verified_assets"].append(key)
         path.write_text(envelope, encoding="utf-8")

@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import publish
+import components
 
 
 class Store:
@@ -111,7 +112,14 @@ class PublicationTests(unittest.TestCase):
         store = Store(old={"index": json.dumps({"schema_version": 1, "releases": []}), "signature": "old"})
         self.exercise(store)
         self.assertEqual(store.writes[-1], (publish.INDEX_KEY, {"previous": '"previous-etag"'}))
-        self.assertEqual(store.writes[0][1], {"immutable": True})
+        self.assertEqual(store.writes[0][1], {"immutable": True, "filename": "nyaterm-vnc-1.0.0-windows-x64.zip"})
+
+    def test_download_names_distinguish_all_published_variants(self):
+        names = [publish.download_filename(dict(component=component, version="1.0.3", target=target, runtime=runtime))
+                 for component in components.IDS for target, runtime in components.component_platforms(component)]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertIn("nyaterm-vnc-1.0.3-linux-x64-glibc-2.31.zip", names)
+        self.assertIn("nyaterm-vnc-1.0.3-macos-arm64.zip", names)
 
     def test_index_conflict_is_reported_without_retrying_stale_state(self):
         store = Store(conflict=True)
@@ -147,16 +155,21 @@ class PublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "component.zip"
             source.write_bytes(b"signed original")
+            filename = "nyaterm-vnc-1.0.3-windows-x64.zip"
             for existing in (b"signed original", b"different signature"):
                 def fetch(key, destination):
                     destination.write_bytes(existing)
                     return '"etag"'
                 with mock.patch.object(store, "call", return_value=mock.Mock(returncode=1)) as call, mock.patch.object(store, "fetch", side_effect=fetch):
                     if existing == source.read_bytes():
-                        store.put("asset", source, immutable=True)
+                        store.put("asset", source, immutable=True, filename=filename)
                     else:
-                        with self.assertRaises(RuntimeError): store.put("asset", source, immutable=True)
+                        with self.assertRaises(RuntimeError):
+                            store.put("asset", source, immutable=True, filename=filename)
                     self.assertIn("--if-none-match", call.call_args.args)
+                    args = call.call_args.args
+                    self.assertEqual(args[args.index("--content-disposition") + 1],
+                                     'attachment; filename="nyaterm-vnc-1.0.3-windows-x64.zip"')
 
     def test_retry_after_partial_upload_preserves_previous_component(self):
         objects = {}
@@ -180,7 +193,9 @@ class PublicationTests(unittest.TestCase):
             root = Path(temporary)
             for name in ("first", "second"): (root / (name + ".zip")).write_bytes(name.encode())
             def record(path):
-                return 'vnc/' + path.stem, dict(component="vnc", version="1.0.0", target=path.stem, runtime="y")
+                arch = "x86_64" if path.stem == "first" else "aarch64"
+                return 'vnc/' + path.stem, dict(component="vnc", version="1.0.0",
+                                                target=f"{arch}-pc-windows-msvc", runtime="windows-msvc")
             with mock.patch.object(publish, "release_record", side_effect=record), mock.patch.object(publish, "verify_signature"), mock.patch.object(publish, "sign_bytes", return_value="signed"):
                 before = objects[publish.INDEX_KEY]
                 with self.assertRaises(RuntimeError): publish.publish(root, ResumableStore())
